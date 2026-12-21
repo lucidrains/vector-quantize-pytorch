@@ -526,6 +526,15 @@ def test_bypass_kmeans_freezing_param_groups_and_custom_quantizer():
     assert not any(p.requires_grad for p in ae.decoder.parameters())
     ae.freeze(decoder = False)
 
+    for q_rvq in (
+        ResidualVQ(dim = dim, num_quantizers = 2, codebook_size = 16, shared_codebook = True),
+        GroupedResidualVQ(dim = dim, groups = 2, num_quantizers = 2, codebook_size = 16),
+    ):
+        ae_rvq = AutoEncoder(nn.Identity(), q_rvq, nn.Identity()).freeze(quantizer = True)
+        cb = q_rvq.codebooks.clone()
+        ae_rvq(torch.randn(2, 8, dim))
+        assert torch.equal(q_rvq.codebooks, cb)
+
     ae_sim = AutoEncoder(nn.Linear(12, dim), SimVQ(dim = dim, codebook_size = 32), nn.Linear(dim, 12))
     groups = ae_sim.param_groups(lr = 1e-3, codebook_lr = 1e-4, weight_decay = 1e-2)
     assert len(groups) == 2 and groups[0]['lr'] == 1e-3 and groups[1]['lr'] == 1e-4

@@ -252,7 +252,7 @@ class ResidualVQ(Module):
 
         # define vq across layers
 
-        self.layers = ModuleList([VectorQuantize(dim = codebook_dim, codebook_size = layer_codebook_size, codebook_dim = codebook_dim, accept_image_fmap = accept_image_fmap, **vq_kwargs) for layer_codebook_size in codebook_sizes])
+        self.layers = ModuleList([VectorQuantize(dim = codebook_dim, codebook_size = layer_codebook_size, codebook_dim = codebook_dim, **vq_kwargs) for layer_codebook_size in codebook_sizes])
 
         assert all([not vq.has_projections for vq in self.layers])
 
@@ -385,7 +385,12 @@ class ResidualVQ(Module):
     def get_output_from_indices(self, indices):
         codes = self.get_codes_from_indices(indices)
         codes_summed = reduce(codes, 'q ... -> ...', 'sum')
-        return self.project_out(codes_summed)
+        out = self.project_out(codes_summed)
+
+        if self.accept_image_fmap:
+            out = rearrange(out, 'b ... d -> b d ...')
+
+        return out
 
     def forward(
         self,
@@ -394,10 +399,17 @@ class ResidualVQ(Module):
         indices: Tensor | list[Tensor] | None = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         beam_size = None,
         rand_quantize_dropout_fixed_seed = None
     ):
+
+        # handle image feature map
+
+        if self.accept_image_fmap:
+            assert not exists(mask)
+            height, width = shape(x, 'b c [h w]')
+            x = rearrange(x, 'b c h w -> b (h w) c')
 
         # variables
 
@@ -592,6 +604,8 @@ class ResidualVQ(Module):
 
             if self.training:
                 for vq, layer_input, indices in zip(self.layers, all_residuals.unbind(dim = -2), all_indices.unbind(dim = -1)): # in the case of quantize dropout, zip will terminate with the shorter sequence, which should be all_residuals
+                    if default(freeze_codebook, vq.freeze_codebook):
+                        continue
 
                     vq.update_indices(layer_input, indices, mask = mask)
 
@@ -600,12 +614,14 @@ class ResidualVQ(Module):
         if self.training and self.shared_codebook:
 
             shared_layer = first(self.layers)
-            if self.vq_is_ema_updating:
-                shared_layer._codebook.update_ema()
-                shared_layer.update_in_place_optimizer()
 
-            all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
-            shared_layer.expire_codes_(all_codes_for_expire)
+            if not default(freeze_codebook, shared_layer.freeze_codebook):
+                if self.vq_is_ema_updating:
+                    shared_layer._codebook.update_ema()
+                    shared_layer.update_in_place_optimizer()
+
+                all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
+                shared_layer.expire_codes_(all_codes_for_expire)
 
         # handle diveq
 
@@ -635,6 +651,12 @@ class ResidualVQ(Module):
 
         if return_loss:
             return quantized_out, sum(ce_losses)
+
+        # restore image feature map shape
+
+        if self.accept_image_fmap:
+            quantized_out = rearrange(quantized_out, 'b (h w) c -> b c h w', h = height, w = width)
+            all_indices = rearrange(all_indices, 'b (h w) q -> b h w q', h = height, w = width)
 
         # stack all losses and indices
 
@@ -701,7 +723,7 @@ class GroupedResidualVQ(Module):
         indices = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         mask = None,
     ):
         split_dim, device = self.split_dim, x.device
