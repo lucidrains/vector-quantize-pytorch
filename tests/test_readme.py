@@ -1,5 +1,7 @@
 import torch
 import pytest
+from einops import rearrange
+from torch_einops_utils.shape import size
 
 def exists(v):
     return v is not None
@@ -595,5 +597,5 @@ def test_expire_codes_no_duplicates_when_batch_smaller_than_codebook():
     for _ in range(20):
         vq(torch.randn(1, 800, 32))   # 800 vectors per step for 1024 codes
 
-    codebook = vq._codebook.embed.flatten(0, -2)
-    assert codebook.unique(dim = 0).shape[0] == codebook.shape[0]
+    codebook = rearrange(vq._codebook.embed, '... d -> (...) d')
+    assert size(codebook.unique(dim = 0), '[c] d') == size(codebook, '[c] d')

@@ -15,7 +15,8 @@ from torch import tensor, Tensor, int32, int64, tanh, atanh, clamp
 from torch.amp import autocast
 
 import einx
-from einops import rearrange, pack, unpack
+from einops import einsum, rearrange, pack, unpack
+from torch_einops_utils.shape import assert_shape
 
 import math
 import random
@@ -178,9 +179,7 @@ class FSQ(Module):
     def quantize(self, z):
         """ Quantizes z, returns quantized zhat, same shape as z. """
 
-        shape, device, preserve_symmetry = z.shape[0], z.device, self.preserve_symmetry
-        bound_fn = self.symmetry_preserving_bound if preserve_symmetry else self.bound
-
+        bound_fn = self.symmetry_preserving_bound if self.preserve_symmetry else self.bound
         return bound_fn(z, hard_clamp = self.bound_hard_clamp)
 
     def maybe_apply_noise(self, bounded_z):
@@ -226,7 +225,7 @@ class FSQ(Module):
 
     def codes_to_indices(self, zhat):
         """ Converts a `code` to an index in the codebook. """
-        assert zhat.shape[-1] == self.codebook_dim
+        assert_shape(zhat, '... d', d = self.codebook_dim)
         zhat = self._scale_and_shift(zhat)
         digits = zhat.round().to(self._basis.dtype)
         return (digits * self._basis).sum(dim = -1, dtype = self._basis.dtype)
@@ -240,7 +239,7 @@ class FSQ(Module):
         codes = self._indices_to_codes(indices)
 
         if self.orthogonal_rotation:
-            codes = codes @ self.orthogonal_rot.t()
+            codes = einsum(codes, self.orthogonal_rot, '... i, j i -> ... j')
 
         if self.keep_num_codebooks_dim:
             codes = rearrange(codes, '... c d -> ... (c d)')
@@ -270,7 +269,7 @@ class FSQ(Module):
             z = rearrange(z, 'b d ... -> b ... d')
             z, ps = pack_one(z, 'b * d')
 
-        assert z.shape[-1] == self.dim, f'expected dimension of {self.dim} but found dimension of {z.shape[-1]}'
+        assert_shape(z, '... d', d = self.dim)
 
         z = self.project_in(z)
 
@@ -302,7 +301,7 @@ class FSQ(Module):
             codes = self.maybe_apply_noise(codes)
 
             if self.orthogonal_rotation:
-                codes = codes @ self.orthogonal_rot.t()
+                codes = einsum(codes, self.orthogonal_rot, '... i, j i -> ... j')
 
             codes = rearrange(codes, 'b n c d -> b n (c d)')
 

@@ -15,6 +15,8 @@ from torch.amp import autocast
 
 import einx
 from einops import rearrange, repeat, reduce, pack, unpack
+from torch_einops_utils import lens_to_mask, pad_right_ndim_to, shape_with_replace
+from torch_einops_utils.shape import assert_shape, is_shape, shape, size
 
 from loguru import logger
 
@@ -42,11 +44,7 @@ def l2norm(t, dim = -1,  eps = 1e-6):
 def safe_div(num, den, eps = 1e-6):
     return num / den.clamp(min = eps)
 
-def append_dims_to(t, ndims):
-    assert t.ndim <= ndims
-    append_ndims = ndims - t.ndim
-    shape = t.shape
-    return t.reshape(*shape, *((1,) * append_ndims))
+append_dims_to = pad_right_ndim_to
 
 def Sequential(*modules):
     modules = [*filter(exists, modules)]
@@ -88,11 +86,11 @@ def ema_inplace(old, new, decay, weight = None):
     weight = default(weight, 1.)
 
     if is_tensor(weight):
-        if weight.ndim == 1:
+        if is_shape(weight, 'c'):
             weight = rearrange(weight, 'c -> 1 c')
 
-        assert weight.ndim == 2 and weight.shape == old.shape[:2]
-        weight = append_dims_to(weight, old.ndim)
+        assert_shape([(weight, 'h c'), (old, 'h c ...')])
+        weight = pad_right_ndim_to(weight, old.ndim)
 
     new = new.to(old)
 
@@ -107,12 +105,8 @@ def pack_one(t, pattern):
 
     return packed, unpack_one
 
-def lens_to_mask(lens, max_length):
-    seq = torch.arange(max_length, device = lens.device)
-    return seq < lens[:, None]
-
-def uniform_init(*shape):
-    t = torch.empty(shape)
+def uniform_init(*dims):
+    t = torch.empty(dims)
     nn.init.kaiming_uniform_(t)
     return t
 
@@ -129,7 +123,7 @@ def gumbel_sample(
     training = True,
     topk = None
 ):
-    dtype, size = logits.dtype, logits.shape[dim]
+    dtype, dim_size = logits.dtype, logits.shape[dim]
 
     if training and stochastic and temperature > 0:
         sampling_logits = (logits / temperature) + gumbel_noise(logits)
@@ -141,7 +135,7 @@ def gumbel_sample(
     else:
         ind = sampling_logits.argmax(dim = dim)
 
-    one_hot = F.one_hot(ind, size).type(dtype)
+    one_hot = F.one_hot(ind, dim_size).type(dtype)
 
     if not straight_through or temperature <= 0. or not training:
         return ind, one_hot
@@ -152,7 +146,7 @@ def gumbel_sample(
     return ind, one_hot
 
 def sample_vectors(samples, num):
-    num_samples, device = samples.shape[0], samples.device
+    num_samples, device = size(samples, '[n] ...'), samples.device
     if num_samples >= num:
         indices = torch.randperm(num_samples, device = device)[:num]
     else:
@@ -189,17 +183,17 @@ def sample_multinomial(total_count, probs):
     return sample.to(device)
 
 def all_gather_sizes(x, dim):
-    size = tensor(x.shape[dim], dtype = torch.long, device = x.device)
-    all_sizes = [torch.empty_like(size) for _ in range(distributed.get_world_size())]
-    distributed.all_gather(all_sizes, size)
+    dim_size = tensor(x.shape[dim], dtype = torch.long, device = x.device)
+    all_sizes = [torch.empty_like(dim_size) for _ in range(distributed.get_world_size())]
+    distributed.all_gather(all_sizes, dim_size)
     return torch.stack(all_sizes)
 
 def all_gather_variably_sized(x, sizes, dim = 0):
     rank = distributed.get_rank()
     all_x = []
 
-    for i, size in enumerate(sizes):
-        t = x if i == rank else x.new_empty(pad_shape(x.shape, size, dim))
+    for i, dim_size in enumerate(sizes):
+        t = x if i == rank else x.new_empty(shape_with_replace(x, {dim: dim_size}))
         distributed.broadcast(t, src = i, async_op = True)
         all_x.append(t)
 
@@ -227,7 +221,7 @@ def sample_vectors_distributed(local_samples, num):
     return rearrange(out, '... -> 1 ...')
 
 def batched_bincount(x, *, minlength):
-    batch, dtype, device = x.shape[0], x.dtype, x.device
+    batch, dtype, device = size(x, '[b] ...'), x.dtype, x.device
     target = torch.zeros(batch, minlength, dtype = dtype, device = device)
     values = torch.ones_like(x)
     target.scatter_add_(-1, x, values)
@@ -241,7 +235,8 @@ def kmeans(
     sample_fn = batched_sample_vectors,
     all_reduce_fn = noop
 ):
-    num_codebooks, dim, dtype, device = samples.shape[0], samples.shape[-1], samples.dtype, samples.device
+    num_codebooks, dim = shape(samples, '[h] ... [d]')
+    dtype = samples.dtype
 
     means = sample_fn(samples, num_clusters)
 
@@ -337,7 +332,7 @@ def is_distributed():
 
 def orthogonal_loss_fn(t):
     # eq (2) from https://arxiv.org/abs/2112.00384
-    h, n = t.shape[:2]
+    h, n = shape(t, '[h n] d')
     normed_codes = l2norm(t)
     cosine_sim = einsum('h i d, h j d -> h i j', normed_codes, normed_codes)
     return (cosine_sim ** 2).sum() / (h * n ** 2) - (1 / n)
@@ -356,6 +351,7 @@ class Codebook(Module):
         decay = 0.8,
         eps = 1e-5,
         dead_code_threshold_ratio = 0.1,
+        dead_code_distance_ratio = None,
         reset_cluster_size_ratio = None,
         threshold_ema_dead_code = None,
         reset_cluster_size = None,
@@ -406,6 +402,16 @@ class Codebook(Module):
         self.dead_code_threshold_ratio = dead_code_threshold_ratio
         self.has_dead_code_replacement = dead_code_threshold_ratio > 0.
 
+        # distance-aware revival, from Eyal Weiss - https://arxiv.org/abs/2611.18238
+
+        if exists(dead_code_distance_ratio):
+            assert dead_code_threshold_ratio > 0., 'dead_code_distance_ratio requires dead_code_threshold_ratio > 0'
+            assert not use_cosine_sim, 'dead_code_distance_ratio is only supported for euclidean codebooks'
+            assert not affine_param, 'dead_code_distance_ratio is not supported with affine_param'
+            assert not exists(vq_bridge), 'dead_code_distance_ratio is not supported with vq_bridge'
+
+        self.dead_code_distance_ratio = dead_code_distance_ratio
+
         self.reset_cluster_size_ratio = default(reset_cluster_size_ratio, dead_code_threshold_ratio)
 
         assert callable(gumbel_sample)
@@ -425,6 +431,9 @@ class Codebook(Module):
         self.register_buffer('initted', tensor(not kmeans_init))
         self.register_buffer('cluster_size', torch.zeros(num_codebooks, codebook_size))
         self.register_buffer('embed_avg', torch.zeros(num_codebooks, codebook_size, dim))
+
+        if exists(dead_code_distance_ratio):
+            self.register_buffer('codebook_distortion', torch.zeros(num_codebooks, codebook_size))
 
         self.learnable_codebook = learnable_codebook
         if learnable_codebook:
@@ -463,13 +472,13 @@ class Codebook(Module):
             return
 
         if exists(mask):
-            c = data.shape[0]
+            c = size(data, '[c] ...')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
         if is_empty(data):
             return
 
-        num_samples = data.shape[-2]
+        num_samples = size(data, '... [n] d')
 
         if num_samples < self.codebook_size:
             logger.warning(f'k-means init received {num_samples} vectors for a codebook of {self.codebook_size} - duplicates will be sampled')
@@ -484,6 +493,10 @@ class Codebook(Module):
         )
 
         self.embed.data.copy_(embed)
+
+        if exists(self.dead_code_distance_ratio):
+            self.codebook_distortion.data.zero_()
+
         self.initted.data.copy_(tensor(True))
 
     @torch.jit.ignore
@@ -522,7 +535,7 @@ class Codebook(Module):
         data = rearrange(data, 'h ... d -> h (...) d')
 
         if exists(mask):
-            c = data.shape[0]
+            c = size(data, '[c] n d')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
         if is_empty(data):
@@ -535,7 +548,7 @@ class Codebook(Module):
             self.update_with_decay('batch_variance', reduce(data, 'h n d -> h 1 d', var_fn), self.affine_param_batch_decay)
             return
 
-        num_vectors, device, dtype = data.shape[-2], data.device, data.dtype
+        num_vectors, device, dtype = size(data, 'h [n] d'), data.device, data.dtype
 
         # number of vectors, for denominator
 
@@ -573,7 +586,7 @@ class Codebook(Module):
             if is_empty(samples):
                 continue
 
-            num_samples = samples.shape[0]
+            num_samples = size(samples, '[n] ...')
             num_dead = mask.sum().item()
 
             if num_dead == 0:
@@ -602,12 +615,32 @@ class Codebook(Module):
             self.cluster_size.data[ind][mask] = reset_cluster_size
             self.embed_avg.data[ind][mask] = sampled * reset_cluster_size
 
+            if exists(self.dead_code_distance_ratio):
+                self.codebook_distortion.data[ind][mask] = 0.
+
     def expire_codes_(self, batch_samples, seq_mask = None):
         if not self.has_dead_code_replacement or not self.training:
             return
 
         mean_cluster_size = self.cluster_size.mean(dim = -1, keepdim = True)
         expired_codes = self.cluster_size < (mean_cluster_size * self.dead_code_threshold_ratio)
+
+        if exists(self.dead_code_distance_ratio):
+            mse = self.codebook_distortion.sum(dim = -1) / self.cluster_size.sum(dim = -1).clamp_min(self.eps)
+            embed = self.embed.detach()
+            delta = torch.full_like(self.cluster_size, float('inf'))
+
+            for ind in range(self.num_codebooks):
+                candidate_indices = expired_codes[ind].nonzero(as_tuple = True)[0]
+                if candidate_indices.numel() == 0:
+                    continue
+
+                for chunk in candidate_indices.split(max(1, 2 ** 24 // self.codebook_size)):
+                    dists = torch.cdist(embed[ind, chunk], embed[ind]).pow(2)
+                    dists[torch.arange(chunk.numel(), device = dists.device), chunk] = float('inf')
+                    delta[ind, chunk] = dists.amin(dim = -1)
+
+            expired_codes &= delta <= self.dead_code_distance_ratio * rearrange(mse, 'h -> h 1')
 
         if not torch.any(expired_codes):
             return
@@ -648,6 +681,17 @@ class Codebook(Module):
 
         if callable(ema_update_weight):
             ema_update_weight = ema_update_weight(embed_sum, cluster_size)
+
+        if exists(self.dead_code_distance_ratio):
+            assigned_embed = einsum('h n c, h c d -> h n d', embed_onehot, self.embed.detach())
+            sq_dist = ((flatten.detach() - assigned_embed) ** 2).sum(dim = -1)
+            distortion = einsum('h n, h n c -> h c', sq_dist, embed_onehot).detach()
+            self.all_reduce_fn(distortion)
+
+            if accum_ema_update:
+                accum_grad_(self.codebook_distortion, distortion)
+            else:
+                ema_inplace(self.codebook_distortion, distortion, self.decay, ema_update_weight)
 
         if accum_ema_update:
             accum_grad_(self.cluster_size, cluster_size)
@@ -700,7 +744,9 @@ class Codebook(Module):
         flatten, _ = pack_one(x, 'h * d')
 
         if exists(mask):
-            mask = repeat(mask, 'b n -> c (b h n)', c = flatten.shape[0], h = flatten.shape[-2] // (mask.shape[0] * mask.shape[1]))
+            b, n = shape(mask, 'b n')
+            c, h = shape(flatten, 'c (b h n) d -> c h', b = b, n = n)
+            mask = repeat(mask, 'b n -> c (b h n)', c = c, h = h)
 
         embed_ind, _ = pack_one(embed_ind, 'h *')
         embed_ind = embed_ind.masked_fill(embed_ind == -1, 0)
@@ -727,7 +773,10 @@ class Codebook(Module):
     ):
         ema_update = default(ema_update, self.ema_update)
 
-        needs_codebook_dim = x.ndim < 4
+        assert not (exists(codebook_transform_fn) and exists(self.dead_code_distance_ratio)), 'dead_code_distance_ratio is not supported with codebook_transform_fn'
+
+        is_topk = exists(topk)
+        needs_codebook_dim = x.ndim < 4 or (is_topk and self.num_codebooks == 1)
         sample_codebook_temp = default(sample_codebook_temp, self.sample_codebook_temp)
 
         x = x.float()
@@ -738,10 +787,14 @@ class Codebook(Module):
         dtype = x.dtype
         flatten, unpack_one = pack_one(x, 'h * d')
 
-        is_topk = exists(topk)
-
         if exists(mask):
-            mask = repeat(mask, 'b n -> c (b h n)', c = flatten.shape[0], h = flatten.shape[-2] // (mask.shape[0] * mask.shape[1]))
+            b, n = shape(mask, 'b n')
+            if is_topk:
+                c, j = shape(flatten, 'c (b n j) d -> c j', b = b, n = n)
+                mask = repeat(mask, 'b n -> c (b n j)', c = c, j = j)
+            else:
+                c, h = shape(flatten, 'c (b h n) d -> c h', b = b, n = n)
+                mask = repeat(mask, 'b n -> c (b h n)', c = c, h = h)
 
         self.init_embed_(flatten, mask = mask)
 
@@ -804,17 +857,13 @@ class Codebook(Module):
 
         else:
             if exists(codebook_transform_fn):
-                # quantize = einx.get_at('h b n [c] d, h b n -> h b n d', transformed_embed, embed_ind)
-
-                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n 1 d', d = transformed_embed.shape[-1])
+                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n 1 d', d = size(transformed_embed, '... [d]'))
                 quantize = transformed_embed.gather(-2, repeated_embed_ind)
                 quantize = rearrange(quantize, 'h b n 1 d -> h b n d')
 
             else:
-                # quantize = einx.get_at('h [c] d, h b n -> h b n d', embed, embed_ind)
-
-                repeated_embed = repeat(embed, 'h c d -> h b c d', b = embed_ind.shape[1])
-                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n d', d = embed.shape[-1])
+                repeated_embed = repeat(embed, 'h c d -> h b c d', b = size(embed_ind, 'h [b] n'))
+                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n d', d = size(embed, 'h c [d]'))
                 quantize = repeated_embed.gather(-2, repeated_embed_ind)
 
         if self.training and update_usage and not freeze_codebook and not is_topk:
@@ -853,6 +902,7 @@ class VectorQuantize(Module):
         use_cosine_sim = False,
         layernorm_after_project_in = False, # proposed by @SaltyChtao here https://github.com/lucidrains/vector-quantize-pytorch/issues/26#issuecomment-1324711561
         dead_code_threshold_ratio = 0.,
+        dead_code_distance_ratio = None,
         reset_cluster_size_ratio = None,
         threshold_ema_dead_code = None,
         reset_cluster_size = None,
@@ -976,6 +1026,7 @@ class VectorQuantize(Module):
             decay = decay,
             eps = eps,
             dead_code_threshold_ratio = dead_code_threshold_ratio,
+            dead_code_distance_ratio = dead_code_distance_ratio,
             reset_cluster_size_ratio = reset_cluster_size_ratio,
             threshold_ema_dead_code = threshold_ema_dead_code,
             reset_cluster_size = reset_cluster_size,
@@ -1044,13 +1095,14 @@ class VectorQuantize(Module):
         is_multiheaded = codebook.ndim > 2
 
         if not is_multiheaded:
-            codes = codebook[indices]
+            codes = einx.get_at('[c] d, ... -> ... d', codebook, indices)
         else:
             indices, unpack_one = pack_one(indices, 'b * h')
             indices = rearrange(indices, 'b n h -> b h n')
 
-            indices = repeat(indices, 'b h n -> b h n d', d = codebook.shape[-1])
-            codebook = repeat(codebook, 'h n d -> b h n d', b = indices.shape[0])
+            b = size(indices, '[b] h n')
+            indices = repeat(indices, 'b h n -> b h n d', d = size(codebook, 'h c [d]'))
+            codebook = repeat(codebook, 'h c d -> b h c d', b = b)
 
             codes = codebook.gather(2, indices)
             codes = rearrange(codes, 'b h n d -> b n (h d)')
@@ -1102,7 +1154,6 @@ class VectorQuantize(Module):
     def update_indices(self, x, indices, mask = None):
         if self.accept_image_fmap:
             assert not exists(mask)
-            height, width = x.shape[-2:]
             x = rearrange(x, 'b c h w -> b (h w) c')
 
         if self.accept_3d_fmap:
@@ -1128,7 +1179,7 @@ class VectorQuantize(Module):
         if self.accept_3d_fmap:
              indices = rearrange(indices, 'b d h w ... -> b (d h w) ...')
 
-        if x.ndim == 2: # only one token
+        if is_shape(x, 'b d'): # only one token
              indices = rearrange(indices, 'b ... -> b 1 ...')
 
         self._codebook.update_indices(x, indices, mask = mask)
@@ -1174,17 +1225,18 @@ class VectorQuantize(Module):
         assert not (exists(mask) and exists(lens))
 
         if exists(lens):
-            mask = lens_to_mask(lens, x.shape[1])
+            mask = lens_to_mask(lens, size(x, 'b [n] ...'))
 
         # handle one token given
 
-        only_one = x.ndim == 2
+        only_one = is_shape(x, 'b d')
 
         if only_one:
             assert not exists(mask)
             x = rearrange(x, 'b d -> b 1 d')
 
-        shape, dtype, device, heads, is_multiheaded, codebook_size, return_loss = x.shape, x.dtype, x.device, self.heads, self.heads > 1, self.codebook_size, exists(indices)
+        batch, dtype, device = size(x, '[b] ...'), x.dtype, x.device
+        heads, is_multiheaded, return_loss = self.heads, self.heads > 1, exists(indices)
 
         need_transpose = not self.channel_last and not self.accept_image_fmap and not self.accept_3d_fmap and not only_one
         should_inplace_optimize = exists(self.in_place_codebook_optimizer)
@@ -1193,12 +1245,12 @@ class VectorQuantize(Module):
 
         if self.accept_image_fmap:
             assert not exists(mask)
-            height, width = x.shape[-2:]
+            height, width = shape(x, 'b c [h w]')
             x = rearrange(x, 'b c h w -> b (h w) c')
 
         if self.accept_3d_fmap:
             assert not exists(mask)
-            depth, height, width = x.shape[-3:]
+            depth, height, width = shape(x, 'b c [d h w]')
             x = rearrange(x, 'b c d h w -> b (d h w) c')
 
         if need_transpose:
@@ -1249,7 +1301,9 @@ class VectorQuantize(Module):
 
                 loss_mask = mask
                 if is_multiheaded:
-                    loss_mask = repeat(mask, 'b n -> c (b h) n', c = loss.shape[0], h = loss.shape[1] // mask.shape[0])
+                    b = size(mask, '[b] n')
+                    c, h = shape(loss, 'c (b h) ... -> c h', b = b)
+                    loss_mask = repeat(mask, 'b n -> c (b h) n', c = c, h = h)
 
                 loss = loss[loss_mask].mean()
 
@@ -1304,7 +1358,7 @@ class VectorQuantize(Module):
                 dist_einops_eq = '1 (b h) n l -> b l n h'
 
             ce_loss = F.cross_entropy(
-                rearrange(distances, dist_einops_eq, b = shape[0]),
+                rearrange(distances, dist_einops_eq, b = batch),
                 codes,
                 ignore_index = -1
             )
@@ -1385,7 +1439,9 @@ class VectorQuantize(Module):
 
                         loss_mask = mask
                         if is_multiheaded:
-                            loss_mask = repeat(loss_mask, 'b n -> c (b h) n', c = commit_loss.shape[0], h = commit_loss.shape[1] // mask.shape[0])
+                            b = size(loss_mask, '[b] n')
+                            c, h = shape(commit_loss, 'c (b h) ... -> c h', b = b)
+                            loss_mask = repeat(loss_mask, 'b n -> c (b h) n', c = c, h = h)
 
                         commit_loss = commit_loss[loss_mask].mean()
                     else:
@@ -1403,7 +1459,7 @@ class VectorQuantize(Module):
                     unique_code_ids = torch.unique(embed_ind)
                     codebook = codebook[:, unique_code_ids]
 
-                num_codes = codebook.shape[-2]
+                num_codes = size(codebook, '... [c] d')
 
                 if exists(self.orthogonal_reg_max_codes) and num_codes > self.orthogonal_reg_max_codes:
                     rand_ids = torch.randperm(num_codes, device = device)[:self.orthogonal_reg_max_codes]

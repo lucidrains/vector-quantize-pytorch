@@ -16,6 +16,8 @@ import torch
 from einops import rearrange
 from torch import int32, nn
 from torch.nn import Module
+from torch_einops_utils import pack_with_inverse
+from torch_einops_utils.shape import assert_shape
 
 
 def default(*args):
@@ -313,11 +315,10 @@ class FSP(Module):
 
         if self.channel_first:
             z = rearrange(z, "b d ... -> b ... d")
-        z_shape = z.shape
-        assert z_shape[-1] == self.dim, (
-            f"expected dimension of {self.dim} but found dimension of {z_shape[-1]}"
-        )
-        z = z.reshape(-1, self.dim)
+
+        assert_shape(z, "... d", d = self.dim)
+
+        z, inverse_pack = pack_with_inverse(z, "* d")
         z = self.project_in(z)
 
         norm_loss, norm_info = self.vector_norm(z)
@@ -350,9 +351,9 @@ class FSP(Module):
         indices = self.level_indices_to_indices(level_indices)
         q_z = self.project_out(q_z)
 
-        level_indices = level_indices.reshape(z_shape[:-1] + (-1,))
-        indices = indices.reshape(z_shape[:-1])
-        q_z = q_z.reshape(z_shape)
+        level_indices = inverse_pack(level_indices, "* d")
+        indices = inverse_pack(indices, "*")
+        q_z = inverse_pack(q_z, "* d")
         if self.channel_first:
             q_z = rearrange(q_z, "b ... d -> b d ...")
 

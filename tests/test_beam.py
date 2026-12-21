@@ -2,6 +2,7 @@ import pytest
 param = pytest.mark.parametrize
 
 import torch
+from einops import rearrange
 from vector_quantize_pytorch import VectorQuantize
 
 @param('training', (True, False))
@@ -122,7 +123,7 @@ def test_topk_channel_first_with_mask(training):
     assert indices.shape == (2, 4, 2)
     assert loss.shape == (2, 4, 2)
 
-    quantize = quantize.permute(0, 2, 1, 3)
+    quantize = rearrange(quantize, 'b d n k -> b n d k')
 
     assert torch.equal(quantize[~mask], torch.zeros_like(quantize[~mask]))
     assert torch.equal(indices[~mask], torch.full_like(indices[~mask], -1))
