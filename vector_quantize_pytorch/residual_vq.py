@@ -401,7 +401,7 @@ class ResidualVQ(Module):
 
         # variables
 
-        lead_dims = tuple(shape(x, '... d -> ...'))
+        lead_dims = tuple(shape(x, 'b d ... -> b ...' if self.accept_image_fmap else '... d -> ...'))
         num_quant, quant_dropout_multiple_of, return_loss, device = self.num_quantizers, self.quantize_dropout_multiple_of, exists(indices), x.device
 
         orig_input = x
@@ -493,7 +493,8 @@ class ResidualVQ(Module):
 
             # save the residual input for maybe expiration as well as ema update after beam search
 
-            all_residuals = cat((all_residuals, rearrange(residual, '... d -> ... 1 d')), dim = -2)
+            residual_channel_last = rearrange(residual, 'b d ... -> b ... d') if self.accept_image_fmap else residual
+            all_residuals = cat((all_residuals, rearrange(residual_channel_last, '... d -> ... 1 d')), dim = -2)
 
             # vector quantize forward
 

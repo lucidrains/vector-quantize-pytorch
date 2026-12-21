@@ -133,6 +133,24 @@ def test_grouped_residual_vq():
 
     quantized, indices, commit_loss = residual_vq(x)
 
+@pytest.mark.parametrize('shared_codebook', (True, False))
+def test_residual_vq_image_fmap(shared_codebook):
+    from vector_quantize_pytorch import ResidualVQ, GroupedResidualVQ
+
+    x = torch.randn(1, 32, 3, 5)
+
+    residual_vq = ResidualVQ(dim = 32, num_quantizers = 4, codebook_size = 64, shared_codebook = shared_codebook, accept_image_fmap = True)
+    quantized, indices, commit_loss = residual_vq(x)
+
+    assert quantized.shape == x.shape
+    assert indices.shape == (1, 3, 5, 4)
+
+    grouped_vq = GroupedResidualVQ(dim = 32, groups = 2, num_quantizers = 4, codebook_size = 64, accept_image_fmap = True)
+    quantized, indices, commit_loss = grouped_vq(x)
+
+    assert quantized.shape == x.shape
+    assert indices.shape == (2, 1, 3, 5, 4)
+
 def test_residual_vq3():
     from vector_quantize_pytorch import ResidualVQ
 
