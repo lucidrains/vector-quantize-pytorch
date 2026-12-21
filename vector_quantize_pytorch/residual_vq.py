@@ -394,7 +394,7 @@ class ResidualVQ(Module):
         indices: Tensor | list[Tensor] | None = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         beam_size = None,
         rand_quantize_dropout_fixed_seed = None
     ):
@@ -405,6 +405,8 @@ class ResidualVQ(Module):
         num_quant, quant_dropout_multiple_of, return_loss, device = self.num_quantizers, self.quantize_dropout_multiple_of, exists(indices), x.device
 
         orig_input = x
+
+        freeze_codebook = default(freeze_codebook, first(self.layers).freeze_codebook)
 
         beam_size = default(beam_size, self.beam_size if self.training else self.eval_beam_size)
 
@@ -590,14 +592,14 @@ class ResidualVQ(Module):
 
             # handle updating codebook usage and ema
 
-            if self.training:
+            if self.training and not freeze_codebook:
                 for vq, layer_input, indices in zip(self.layers, all_residuals.unbind(dim = -2), all_indices.unbind(dim = -1)): # in the case of quantize dropout, zip will terminate with the shorter sequence, which should be all_residuals
 
                     vq.update_indices(layer_input, indices, mask = mask)
 
         # if shared codebook, update ema only at end
 
-        if self.training and self.shared_codebook:
+        if self.training and self.shared_codebook and not freeze_codebook:
 
             shared_layer = first(self.layers)
             if self.vq_is_ema_updating:
@@ -701,7 +703,7 @@ class GroupedResidualVQ(Module):
         indices = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         mask = None,
     ):
         split_dim, device = self.split_dim, x.device

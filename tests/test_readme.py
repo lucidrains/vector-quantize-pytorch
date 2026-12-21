@@ -133,6 +133,20 @@ def test_grouped_residual_vq():
 
     quantized, indices, commit_loss = residual_vq(x)
 
+@pytest.mark.parametrize('shared_codebook', (True, False))
+@pytest.mark.parametrize('beam_size', (None, 2))
+@pytest.mark.parametrize('grouped', (True, False))
+def test_residual_vq_freeze_codebook_init(shared_codebook, beam_size, grouped):
+    from vector_quantize_pytorch import ResidualVQ, GroupedResidualVQ
+
+    kwargs = dict(dim = 8, num_quantizers = 2, codebook_size = 16, shared_codebook = shared_codebook, beam_size = beam_size, kmeans_init = False, freeze_codebook = True)
+    residual_vq = GroupedResidualVQ(groups = 2, **kwargs) if grouped else ResidualVQ(**kwargs)
+
+    codebooks = residual_vq.codebooks.clone()
+    residual_vq(torch.randn(2, 16, 8))
+
+    assert torch.equal(residual_vq.codebooks, codebooks)
+
 def test_residual_vq3():
     from vector_quantize_pytorch import ResidualVQ
 
