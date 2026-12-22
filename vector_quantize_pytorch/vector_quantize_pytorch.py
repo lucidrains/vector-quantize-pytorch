@@ -1225,7 +1225,7 @@ class VectorQuantize(Module):
         assert not (exists(mask) and exists(lens))
 
         if exists(lens):
-            mask = lens_to_mask(lens, size(x, 'b [n] ...'))
+            mask = lens_to_mask(lens, size(x, 'b [n] ...') if self.channel_last else size(x, '... [n]'))
 
         # handle one token given
 
