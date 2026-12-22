@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from einops import rearrange, repeat, reduce
 from torch_einops_utils import pack_with_inverse, temp_eval
+from torch_einops_utils.shape import is_shape, size
 
 from vector_quantize_pytorch.lookup_free_quantization import LFQ
 
@@ -73,7 +74,7 @@ class EvoLFQ(Module):
 
     def forward(self, x, **kwargs):
         latents = self.encoder(x)
-        is_2d = latents.ndim == 2
+        is_2d = is_shape(latents, 'b d')
 
         if is_2d:
             latents = rearrange(latents, 'b d -> b 1 d')
@@ -119,21 +120,21 @@ class EvoLFQ(Module):
             codebook_dim = self.lfq.codebook_dim
             num_codebooks = self.lfq.num_codebooks
 
-            if num_codebooks > 1 and bits.shape[-1] == codebook_dim * num_codebooks:
+            if num_codebooks > 1 and is_shape(bits, '... d', d = codebook_dim * num_codebooks):
                 bits = rearrange(bits, 'b (c d) -> b c d', c = num_codebooks, d = codebook_dim)
 
-            if bits.ndim == 2:
+            if is_shape(bits, 'b d'):
                 bits = rearrange(bits, 'b d -> b 1 d')
 
             mask = 2 ** torch.arange(codebook_dim - 1, -1, -1, device = self.device)
             indices = reduce(bits * mask, '... d -> ...', 'sum')
 
-            if not self.lfq.keep_num_codebooks_dim and indices.ndim >= 2 and indices.shape[-1] == 1:
+            if not self.lfq.keep_num_codebooks_dim and is_shape(indices, '... _ 1'):
                 indices = rearrange(indices, '... 1 -> ...')
 
             codes = self.lfq.indices_to_codes(indices)
 
-            if codes.ndim == 3 and codes.shape[1] == 1:
+            if is_shape(codes, 'b 1 d'):
                 codes = rearrange(codes, 'b 1 d -> b d')
 
             codes = inverse(codes, '* d')
@@ -156,7 +157,7 @@ class EvoLFQ(Module):
         mutation_rate = default(mutation_rate, self.mutation_rate)
         bits = self.encode(x, return_signs = is_sign)
 
-        num_samples, *_ = bits.shape
+        num_samples = size(bits, '[b] ...')
 
         if num_samples < pop_size:
             repeats = (pop_size + num_samples - 1) // num_samples
@@ -184,7 +185,7 @@ class EvoLFQ(Module):
 
     def tournament_selection(self, population, fitnesses, tournament_size = None):
         tournament_size = default(tournament_size, self.tournament_size)
-        pop_size, *_ = population.shape
+        pop_size = size(population, '[b] ...')
 
         contenders = torch.randint(0, pop_size, (pop_size, tournament_size), device = self.device)
         winner_indices = contenders.gather(1, fitnesses[contenders].argmax(dim = -1, keepdim = True))
@@ -206,7 +207,7 @@ class EvoLFQ(Module):
         mutation_rate = default(mutation_rate, self.mutation_rate)
         elitism_count = default(elitism_count, self.elitism_count)
 
-        pop_size, *_ = pop_bits.shape
+        pop_size = size(pop_bits, '[b] ...')
         num_offspring = pop_size - elitism_count
 
         # evaluate fitness

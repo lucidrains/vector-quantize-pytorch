@@ -13,6 +13,7 @@ from einops import pack, rearrange, unpack
 from torch import Tensor, int32, nn
 from torch.nn import Module
 from torch.optim import Optimizer
+from torch_einops_utils.shape import assert_shape
 
 # helper functions
 
@@ -157,7 +158,7 @@ class LatentQuantize(Module):
         index = torch.stack(
             [
                 torch.argmin(
-                    distance(z[..., i, None], self.values_per_latent[i]), dim=-1
+                    distance(rearrange(z[..., i], "... -> ... 1"), self.values_per_latent[i]), dim=-1
                 )
                 for i in range(self.codebook_dim)
             ],
@@ -189,7 +190,7 @@ class LatentQuantize(Module):
 
     def codes_to_indices(self, zhat: Tensor) -> Tensor:
         """Converts a `code` which contains the number per latent to an index in the codebook."""
-        assert zhat.shape[-1] == self.codebook_dim
+        assert_shape(zhat, "... d", d = self.codebook_dim)
         zhat = self._scale_and_shift(zhat)
         return (zhat * self._basis).sum(dim=-1).to(int32)
 
@@ -231,9 +232,7 @@ class LatentQuantize(Module):
         z = rearrange(z, "b d ... -> b ... d")
         z, ps = pack_one(z, "b * d")
 
-        assert z.shape[-1] == self.dim, (
-            f"expected dimension of {self.dim} but found dimension of {z.shape[-1]}"
-        )
+        assert_shape(z, "... d", d = self.dim)
 
         z = self.project_in(z)
         z = rearrange(z, "b n (c d) -> b n c d", c=self.num_codebooks)
