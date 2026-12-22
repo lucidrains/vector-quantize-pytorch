@@ -21,6 +21,7 @@ from torch.nn import Module
 from torch.amp import autocast
 
 from einops import rearrange, reduce, pack, unpack
+from torch_einops_utils.shape import assert_shape, size
 
 # constants
 
@@ -213,7 +214,7 @@ class LFQ(Module):
         # codes
 
         all_codes = torch.arange(codebook_size)
-        bits = ((all_codes[..., None].int() & self.mask) != 0).float()
+        bits = ((rearrange(all_codes, 'c -> c 1').int() & self.mask) != 0).float()
         codebook = self.bits_to_codes(bits)
 
         self.register_buffer('codebook', codebook.float(), persistent = False)
@@ -238,14 +239,14 @@ class LFQ(Module):
 
         # indices to codes, which are bits of either -1 or 1
 
-        bits = ((indices[..., None].int() & self.mask) != 0).to(self.dtype)
+        bits = ((rearrange(indices, '... -> ... 1').int() & self.mask) != 0).to(self.dtype)
 
         codes = self.bits_to_codes(bits)
 
         codes = self.maybe_l2norm(codes)
 
         if self.orthogonal_rotation:
-            codes = codes @ self.orthogonal_rot.t()
+            codes = einsum('... i, j i -> ... j', codes, self.orthogonal_rot)
 
         codes = rearrange(codes, '... c d -> ... (c d)')
 
@@ -286,7 +287,7 @@ class LFQ(Module):
             x = rearrange(x, 'b d ... -> b ... d')
             x, ps = pack_one(x, 'b * d')
 
-        assert x.shape[-1] == self.dim, f'expected dimension of {self.dim} but received {x.shape[-1]}'
+        assert_shape(x, '... d', d = self.dim)
 
         x = self.project_in(x)
 
@@ -365,7 +366,7 @@ class LFQ(Module):
                 if self.frac_per_sample_entropy < 1.:
                     # account for mask
 
-                    num_tokens = input_for_entropy.size(0)
+                    num_tokens = size(input_for_entropy, '[n] ...')
                     num_sampled_tokens = int(num_tokens * self.frac_per_sample_entropy)
                     rand_mask = torch.randn(num_tokens).argsort(dim = -1) < num_sampled_tokens
 
@@ -431,7 +432,7 @@ class LFQ(Module):
         # rotate back if needed
 
         if self.orthogonal_rotation:
-            x = x @ self.orthogonal_rot.t()
+            x = einsum('... i, j i -> ... j', x, self.orthogonal_rot)
 
         # merge back codebook dim
 

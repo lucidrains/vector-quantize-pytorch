@@ -11,22 +11,22 @@
 # ]
 # ///
 
-from tqdm.auto import trange
+from __future__ import annotations
+
+from functools import partial
 
 import fire
-
 import torch
 import torch.nn as nn
-from torch.nn import Module
-from torchvision import datasets, transforms
-from torch.utils.data import DataLoader
-from torch.optim import SGD, AdamW
-
-from einops import rearrange
 from einops.layers.torch import Rearrange
-
+from torch.nn import Module
+from torch.optim import SGD
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+from tqdm.auto import tqdm
 from x_transformers import ContinuousTransformerWrapper, Encoder
-from vector_quantize_pytorch import VectorQuantize, Sequential
+
+from vector_quantize_pytorch import AutoEncoder, AutoEncoderTrainer, VectorQuantize
 
 # helpers
 
@@ -52,9 +52,7 @@ def VQBridgeViT(
     # see experiments at https://github.com/lucidrains/vector-quantize-pytorch/issues/239#issuecomment-3888240360
 
     input_dim = default(input_dim, dim)
-
     project_in_out_kwargs = dict()
-
     inner_dim = input_dim * patch_size
 
     if patch_size > 1 or inner_dim != dim:
@@ -85,26 +83,37 @@ def SimpleVQAutoEncoder(
     dim = 32,
     vq_bridge: Module | None = None,
     rotation_trick = True,
+    alpha = 10.,
     **vq_kwargs
 ):
-    return Sequential(
+    encoder = [
         nn.Conv2d(1, 16, kernel_size = 3, stride = 1, padding = 1),
         nn.MaxPool2d(kernel_size = 2, stride = 2),
         nn.GELU(),
-        nn.Conv2d(16, 32, kernel_size = 3, stride = 1, padding = 1),
+        nn.Conv2d(16, dim, kernel_size = 3, stride = 1, padding = 1),
         nn.MaxPool2d(kernel_size = 2, stride = 2),
-        VectorQuantize(
+    ]
+
+    decoder = [
+        nn.Upsample(scale_factor = 2, mode = 'nearest'),
+        nn.Conv2d(dim, 16, kernel_size = 3, stride = 1, padding = 1),
+        nn.GELU(),
+        nn.Upsample(scale_factor = 2, mode = 'nearest'),
+        nn.Conv2d(16, 1, kernel_size = 3, stride = 1, padding = 1),
+    ]
+
+    return AutoEncoder(
+        encoder = encoder,
+        quantizer = VectorQuantize(
             dim = dim,
-            accept_image_fmap = True,
             rotation_trick = rotation_trick,
             vq_bridge = vq_bridge,
             **vq_kwargs
         ),
-        nn.Upsample(scale_factor = 2, mode = "nearest"),
-        nn.Conv2d(32, 16, kernel_size = 3, stride = 1, padding = 1),
-        nn.GELU(),
-        nn.Upsample(scale_factor = 2, mode = "nearest"),
-        nn.Conv2d(16, 1, kernel_size = 3, stride = 1, padding = 1),
+        decoder = decoder,
+        output_activation = partial(torch.clamp, min = -1., max = 1.),
+        recon_loss = 'l1',
+        quantize_loss_weight = alpha,
     )
 
 def train(
@@ -120,11 +129,11 @@ def train(
     heads = 4,
     vq_dim = 256,
     vq_depth = 1,
-    alpha = 10,
+    alpha = 10.,
     batch_size = 256
 ):
     torch.random.manual_seed(seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
     vq_bridge = None
 
@@ -142,13 +151,12 @@ def train(
         dim = dim,
         vq_bridge = vq_bridge,
         rotation_trick = rotation_trick,
+        alpha = alpha,
         codebook_size = num_codes,
         learnable_codebook = True,
         in_place_codebook_optimizer = lambda *args, **kwargs: SGD(*args, **kwargs, lr = 1e-3),
         ema_update = False,
-    ).to(device)
-
-    opt = AdamW(model.parameters(), lr = lr)
+    )
 
     transform = transforms.Compose([
         transforms.ToTensor(),
@@ -156,42 +164,36 @@ def train(
     ])
 
     train_dataset = DataLoader(
-        datasets.FashionMNIST(root = "~/data/fashion_mnist", train = True, download = True, transform = transform),
+        datasets.FashionMNIST(root = '~/data/fashion_mnist', train = True, download = True, transform = transform),
         batch_size = batch_size,
         shuffle = True,
     )
 
-    def iterate_dataset(data_loader):
-        data_iter = iter(data_loader)
-        while True:
-            try:
-                x, y = next(data_iter)
-            except StopIteration:
-                data_iter = iter(data_loader)
-                x, y = next(data_iter)
-            yield x.to(device), y.to(device)
+    trainer = AutoEncoderTrainer(
+        model,
+        lr = lr,
+        max_grad_norm = None,
+        device = device,
+    )
 
-    dl_iter = iterate_dataset(train_dataset)
+    pbar = tqdm(total = train_iter)
 
-    pbar = trange(train_iter)
-
-    for _ in pbar:
-        opt.zero_grad()
-        x, _ = next(dl_iter)
-
-        out, indices, cmt_loss = model(x)
-        out = out.clamp(-1., 1.)
-
-        rec_loss = (out - x).abs().mean()
-        (rec_loss + alpha * cmt_loss).backward()
-
-        opt.step()
-
+    def on_step(out):
+        pbar.update(1)
+        active = out.metrics.utilization * 100. if out.metrics else 0.
         pbar.set_description(
-            f"rec loss: {rec_loss.item():.3f} | "
-            f"cmt loss: {cmt_loss.item():.3f} | "
-            f"active %: {indices.unique().numel() / num_codes * 100:.3f}"
+            f'rec loss: {out.recon_loss:.3f} | '
+            f'cmt loss: {out.quantize_loss:.3f} | '
+            f'active %: {active:.3f}'
         )
 
-if __name__ == "__main__":
+    trainer.fit(
+        train_dataset,
+        steps = train_iter,
+        metrics_every = 1,
+        on_step_end = on_step,
+    )
+    pbar.close()
+
+if __name__ == '__main__':
     fire.Fire(train)

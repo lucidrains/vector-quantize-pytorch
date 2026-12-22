@@ -16,3 +16,48 @@ from vector_quantize_pytorch.binary_mapper import BinaryMapper
 from vector_quantize_pytorch.hierarchical_vq import HierarchicalVQ
 
 from vector_quantize_pytorch.utils import Sequential
+
+from vector_quantize_pytorch.autoencoder import (
+    AutoEncoder,
+    AutoEncoderReturn,
+    LossBreakdown,
+    CodebookMetrics,
+    CodebookUsageTracker,
+    compute_codebook_metrics,
+)
+
+from vector_quantize_pytorch.trainer import (
+    AutoEncoderTrainer,
+    TrainStepOutput,
+    EvalOutput,
+)
+
+__all__ = [
+    'VectorQuantize',
+    'ResidualVQ',
+    'GroupedResidualVQ',
+    'RandomProjectionQuantizer',
+    'FSQ',
+    'FSP',
+    'LFQ',
+    'EvoLFQ',
+    'ResidualLFQ',
+    'GroupedResidualLFQ',
+    'ResidualFSQ',
+    'GroupedResidualFSQ',
+    'LatentQuantize',
+    'SimVQ',
+    'ResidualSimVQ',
+    'BinaryMapper',
+    'HierarchicalVQ',
+    'Sequential',
+    'AutoEncoder',
+    'AutoEncoderReturn',
+    'LossBreakdown',
+    'CodebookMetrics',
+    'CodebookUsageTracker',
+    'compute_codebook_metrics',
+    'AutoEncoderTrainer',
+    'TrainStepOutput',
+    'EvalOutput',
+]
