@@ -1096,6 +1096,8 @@ class VectorQuantize(Module):
 
         if not is_multiheaded:
             codes = einx.get_at('[c] d, ... -> ... d', codebook, indices)
+            if self.heads > 1:
+                codes = rearrange(codes, '... h d -> ... (h d)')
         else:
             indices, unpack_one = pack_one(indices, 'b * h')
             indices = rearrange(indices, 'b n h -> b h n')
