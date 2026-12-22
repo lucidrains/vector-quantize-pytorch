@@ -226,6 +226,11 @@ class FSQ(Module):
     def codes_to_indices(self, zhat):
         """ Converts a `code` to an index in the codebook. """
         assert_shape(zhat, '... d', d = self.codebook_dim)
+        if self.orthogonal_rotation:
+            zhat = zhat @ self.orthogonal_rot
+        return self._codes_to_indices(zhat)
+
+    def _codes_to_indices(self, zhat):
         zhat = self._scale_and_shift(zhat)
         digits = zhat.round().to(self._basis.dtype)
         return (digits * self._basis).sum(dim = -1, dtype = self._basis.dtype)
@@ -296,7 +301,7 @@ class FSQ(Module):
             indices = None
 
             if self.return_indices:
-                indices = self.codes_to_indices(codes)
+                indices = self._codes_to_indices(codes)
 
             codes = self.maybe_apply_noise(codes)
 
