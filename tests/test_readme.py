@@ -1,5 +1,7 @@
 import torch
 import pytest
+from einops import rearrange
+from torch_einops_utils.shape import size
 
 def exists(v):
     return v is not None
@@ -75,32 +77,60 @@ def test_vq_mask():
 @pytest.mark.parametrize('train', (True, False))
 @pytest.mark.parametrize('shared_codebook', (True, False))
 @pytest.mark.parametrize('quant_grad_frac', (0., 0.1))
+@pytest.mark.parametrize('accept_image_fmap', (False, True))
 def test_residual_vq(
     implicit_neural_codebook,
     use_cosine_sim,
     train,
     shared_codebook,
-    quant_grad_frac
+    quant_grad_frac,
+    accept_image_fmap
 ):
     from vector_quantize_pytorch import ResidualVQ
 
+    freeze = train and not implicit_neural_codebook
+
     residual_vq = ResidualVQ(
         dim = 32,
-        num_quantizers = 8,
+        codebook_dim = 16 if accept_image_fmap else None,
+        num_quantizers = 4 if accept_image_fmap else 8,
         codebook_size = 128,
         implicit_neural_codebook = implicit_neural_codebook,
         use_cosine_sim = use_cosine_sim,
         shared_codebook = shared_codebook,
-        quant_grad_frac = quant_grad_frac
+        quant_grad_frac = quant_grad_frac,
+        accept_image_fmap = accept_image_fmap,
+        dead_code_threshold_ratio = 0.1 if freeze else 0.,
+        freeze_codebook = freeze
     )
 
-    x = torch.randn(1, 256, 32)
+    x = torch.randn(2, 32, 3, 5) if accept_image_fmap else torch.randn(1, 256, 32)
 
     residual_vq.train(train)
 
-    quantized, indices, commit_loss = residual_vq(x, freeze_codebook = train and not implicit_neural_codebook)
+    codebooks = residual_vq.codebooks.clone()
+    quantized, indices, commit_loss = residual_vq(x)
     quantized_out = residual_vq.get_output_from_indices(indices)
+
+    assert quantized.shape == x.shape
     assert torch.allclose(quantized, quantized_out, atol = 1e-5)
+
+    if freeze:
+        assert torch.equal(residual_vq.codebooks, codebooks)
+
+        # verify forward override and per-layer freeze
+        residual_vq(x, freeze_codebook = False)
+        assert not torch.equal(residual_vq.codebooks, codebooks)
+
+        cb_after = residual_vq.codebooks.clone()
+        residual_vq(x, freeze_codebook = True)
+        assert torch.equal(residual_vq.codebooks, cb_after)
+
+        if not shared_codebook:
+            residual_vq.layers[1].freeze_codebook = False
+            residual_vq(x)
+            assert torch.equal(residual_vq.codebooks[0], cb_after[0])
+            assert not torch.equal(residual_vq.codebooks[1], cb_after[1])
 
 def test_residual_vq2():
     from vector_quantize_pytorch import ResidualVQ
@@ -117,19 +147,31 @@ def test_residual_vq2():
     x = torch.randn(1, 1024, 256)
     quantized, indices, commit_loss = residual_vq(x)
 
-def test_grouped_residual_vq():
+@pytest.mark.parametrize('accept_image_fmap', (False, True))
+@pytest.mark.parametrize('freeze_codebook', (False, True))
+def test_grouped_residual_vq(accept_image_fmap, freeze_codebook):
     from vector_quantize_pytorch import GroupedResidualVQ
 
     residual_vq = GroupedResidualVQ(
-        dim = 256,
-        num_quantizers = 8,      # specify number of quantizers
+        dim = 32 if accept_image_fmap else 256,
+        codebook_dim = 8 if accept_image_fmap else None,
+        num_quantizers = 4 if accept_image_fmap else 8,      # specify number of quantizers
         groups = 2,
-        codebook_size = 1024,    # codebook size
+        codebook_size = 64 if accept_image_fmap else 1024,    # codebook size
+        accept_image_fmap = accept_image_fmap,
+        freeze_codebook = freeze_codebook,
     )
 
-    x = torch.randn(1, 1024, 256)
+    x = torch.randn(2, 32, 3, 5) if accept_image_fmap else torch.randn(1, 1024, 256)
 
+    codebooks = residual_vq.codebooks.clone()
     quantized, indices, commit_loss = residual_vq(x)
+
+    assert quantized.shape == x.shape
+
+    if freeze_codebook:
+        assert torch.equal(residual_vq.codebooks, codebooks)
+        assert torch.allclose(quantized, residual_vq.get_output_from_indices(indices), atol = 1e-5)
 
 def test_residual_vq3():
     from vector_quantize_pytorch import ResidualVQ
@@ -252,16 +294,18 @@ def test_directional_reparam():
 
     quantized, indices, _ = rq(x)
 
+@pytest.mark.parametrize('materialize_codebook', (True, False))
 @pytest.mark.parametrize('preserve_symmetry', (True, False))
 @pytest.mark.parametrize('bound_hard_clamp', (True, False))
 def test_fsq(
+    materialize_codebook,
     preserve_symmetry,
     bound_hard_clamp
 ):
     from vector_quantize_pytorch import FSQ
 
     levels = [8,5,5,5] # see 4.1 and A.4.1 in the paper
-    quantizer = FSQ(levels, preserve_symmetry = preserve_symmetry, bound_hard_clamp = bound_hard_clamp)
+    quantizer = FSQ(levels, preserve_symmetry = preserve_symmetry, bound_hard_clamp = bound_hard_clamp, materialize_codebook = materialize_codebook)
 
     x = torch.randn(1, 1024, 4) # 4 since there are 4 levels
     xhat, indices = quantizer(x)
@@ -561,17 +605,21 @@ def test_hq():
     assert len(indices) == 4
     assert torch.isfinite(commit_loss).all()
 
-def test_diveq():
+@pytest.mark.parametrize('accept_image_fmap', (False, True))
+def test_diveq(accept_image_fmap):
     from vector_quantize_pytorch import ResidualVQ
 
+    dim = 32 if accept_image_fmap else 256
+
     residual_vq = ResidualVQ(
-        dim = 256,
+        dim = dim,
         num_quantizers = 4,
         codebook_size = 256,
-        diveq = True
+        diveq = True,
+        accept_image_fmap = accept_image_fmap
     )
 
-    x = torch.randn(1, 1024, 256)
+    x = torch.randn(2, dim, 3, 5) if accept_image_fmap else torch.randn(1, 1024, dim)
 
     residual_vq.train()
     quantized, indices, commit_loss = residual_vq(x)
@@ -580,6 +628,10 @@ def test_diveq():
     residual_vq.eval()
     quantized_eval, indices_eval, commit_loss_eval = residual_vq(x)
     assert quantized_eval.shape == x.shape
+
+    if accept_image_fmap:
+        raw_codes = residual_vq.get_output_from_indices(indices_eval)
+        assert torch.allclose((quantized_eval - x).norm(dim = 1), (raw_codes - x).norm(dim = 1), atol = 1e-4)
 
 def test_expire_codes_no_duplicates_when_batch_smaller_than_codebook():
     from vector_quantize_pytorch import VectorQuantize
@@ -593,5 +645,5 @@ def test_expire_codes_no_duplicates_when_batch_smaller_than_codebook():
     for _ in range(20):
         vq(torch.randn(1, 800, 32))   # 800 vectors per step for 1024 codes
 
-    codebook = vq._codebook.embed.flatten(0, -2)
-    assert codebook.unique(dim = 0).shape[0] == codebook.shape[0]
+    codebook = rearrange(vq._codebook.embed, '... d -> (...) d')
+    assert size(codebook.unique(dim = 0), '[c] d') == size(codebook, '[c] d')

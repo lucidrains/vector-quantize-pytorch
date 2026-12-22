@@ -18,6 +18,7 @@ from einops import rearrange, repeat, reduce, pack, unpack
 
 import einx
 from einx import get_at
+from torch_einops_utils.shape import assert_shape, is_shape, shape, size
 
 # helper functions
 
@@ -78,7 +79,7 @@ def batch_select(t, indices, pattern = None):
         t, inv_pack = pack_one(t, pattern)
 
 
-    batch_indices = arange(t.shape[0], device = t.device)
+    batch_indices = arange(size(t, '[b] ...'), device = t.device)
     batch_indices = rearrange(batch_indices, 'b -> b 1')
 
     out = t[batch_indices, indices]
@@ -135,14 +136,15 @@ class MLP(Module):
         *,
         condition
     ):
-        one_headed = codes.ndim == 2
+        one_headed = is_shape(codes, 'c d')
 
         condition, _ = pack([condition], 'b * d') # handle condition with ndim 2 - (batch, dim)
 
         if one_headed:
             codes = rearrange(codes, 'c d -> 1 c d')
 
-        heads, num_codes, batch, seq_len = codes.shape[0], codes.shape[-2], condition.shape[0], condition.shape[-2]
+        heads, num_codes = shape(codes, '[h c] d')
+        batch, seq_len = shape(condition, '[b n] d')
 
         codes = repeat(codes, 'h c d -> h b n c d', n = seq_len, b = batch)
         condition = repeat(condition, 'b n d -> h b n c d', c = num_codes, h = heads)
@@ -250,7 +252,7 @@ class ResidualVQ(Module):
 
         # define vq across layers
 
-        self.layers = ModuleList([VectorQuantize(dim = codebook_dim, codebook_size = layer_codebook_size, codebook_dim = codebook_dim, accept_image_fmap = accept_image_fmap, **vq_kwargs) for layer_codebook_size in codebook_sizes])
+        self.layers = ModuleList([VectorQuantize(dim = codebook_dim, codebook_size = layer_codebook_size, codebook_dim = codebook_dim, **vq_kwargs) for layer_codebook_size in codebook_sizes])
 
         assert all([not vq.has_projections for vq in self.layers])
 
@@ -327,7 +329,7 @@ class ResidualVQ(Module):
 
     def get_codes_from_indices(self, indices):
 
-        batch, quantize_dim = indices.shape[0], indices.shape[-1]
+        quantize_dim = size(indices, '... [q]')
 
         # may also receive indices in the shape of 'b h w q' (accept_image_fmap)
 
@@ -383,7 +385,12 @@ class ResidualVQ(Module):
     def get_output_from_indices(self, indices):
         codes = self.get_codes_from_indices(indices)
         codes_summed = reduce(codes, 'q ... -> ...', 'sum')
-        return self.project_out(codes_summed)
+        out = self.project_out(codes_summed)
+
+        if self.accept_image_fmap:
+            out = rearrange(out, 'b ... d -> b d ...')
+
+        return out
 
     def forward(
         self,
@@ -392,14 +399,22 @@ class ResidualVQ(Module):
         indices: Tensor | list[Tensor] | None = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         beam_size = None,
         rand_quantize_dropout_fixed_seed = None
     ):
 
+        # handle image feature map
+
+        if self.accept_image_fmap:
+            assert not exists(mask)
+            height, width = shape(x, 'b c [h w]')
+            x = rearrange(x, 'b c h w -> b (h w) c')
+
         # variables
 
-        input_shape, num_quant, quant_dropout_multiple_of, return_loss, device = x.shape, self.num_quantizers, self.quantize_dropout_multiple_of, exists(indices), x.device
+        lead_dims = tuple(shape(x, '... d -> ...'))
+        num_quant, quant_dropout_multiple_of, return_loss, device = self.num_quantizers, self.quantize_dropout_multiple_of, exists(indices), x.device
 
         orig_input = x
 
@@ -417,7 +432,7 @@ class ResidualVQ(Module):
         residual = x
 
         all_losses = torch.empty((0,), device = device, dtype = torch.float32)
-        all_indices = torch.empty((*input_shape[:-1], 0), device = device, dtype = torch.long)
+        all_indices = torch.empty((*lead_dims, 0), device = device, dtype = torch.long)
 
         if isinstance(indices, list):
             indices = torch.stack(indices)
@@ -446,14 +461,12 @@ class ResidualVQ(Module):
 
         # save all inputs across layers, for use during expiration at end under shared codebook setting, or ema update during beam search
 
-        all_residuals = torch.empty((*input_shape[:-1], 0, self.codebook_dim), dtype = residual.dtype, device = device)
+        all_residuals = torch.empty((*lead_dims, 0, self.codebook_dim), dtype = residual.dtype, device = device)
 
         # maybe prepare beam search
 
         if is_beam_search:
-            prec_dims = x.shape[:-1]
-
-            search_scores = torch.zeros((*prec_dims, 1), device = device, dtype = x.dtype)
+            search_scores = torch.zeros((*lead_dims, 1), device = device, dtype = x.dtype)
 
             residual = rearrange(residual, '... d -> ... 1 d')
             quantized_out = rearrange(quantized_out, '... d -> ... 1 d')
@@ -461,7 +474,7 @@ class ResidualVQ(Module):
             all_residuals = rearrange(all_residuals, '... l d -> ... 1 l d')
             all_indices = rearrange(all_indices, '... l -> ... 1 l')
 
-            all_losses = all_losses.reshape(*input_shape[:-1], 1, 0)
+            all_losses = torch.empty((*lead_dims, 1, 0), device = device, dtype = torch.float32)
 
         # setup the mlps for implicit neural codebook
 
@@ -538,7 +551,7 @@ class ResidualVQ(Module):
 
                 # broadcat the indices
 
-                all_indices = repeat(all_indices, '... j l -> ... j k l', k = embed_indices.shape[-1])
+                all_indices = repeat(all_indices, '... j l -> ... j k l', k = size(embed_indices, '... [k]'))
                 embed_indices = rearrange(embed_indices, '... j k -> ... j k 1')
 
                 all_indices = cat((all_indices, embed_indices), dim = -1)
@@ -546,7 +559,7 @@ class ResidualVQ(Module):
 
                 # broadcat the losses
 
-                all_losses = repeat(all_losses, '... j l -> ... j k l', k = loss.shape[-1])
+                all_losses = repeat(all_losses, '... j l -> ... j k l', k = size(loss, '... [k]'))
                 loss = rearrange(loss, '... -> ... 1')
 
                 all_losses = cat((all_losses, loss), dim = -1)
@@ -556,7 +569,7 @@ class ResidualVQ(Module):
 
                 layer_beam_size = beam_size if not is_last_step else 1
 
-                if search_scores.shape[-1] > layer_beam_size:
+                if size(search_scores, '... [k]') > layer_beam_size:
                     search_scores, select_indices = search_scores.topk(layer_beam_size, dim = -1)
 
                     residual = batch_select(residual, select_indices, '* k d')
@@ -591,6 +604,8 @@ class ResidualVQ(Module):
 
             if self.training:
                 for vq, layer_input, indices in zip(self.layers, all_residuals.unbind(dim = -2), all_indices.unbind(dim = -1)): # in the case of quantize dropout, zip will terminate with the shorter sequence, which should be all_residuals
+                    if default(freeze_codebook, vq.freeze_codebook):
+                        continue
 
                     vq.update_indices(layer_input, indices, mask = mask)
 
@@ -599,12 +614,14 @@ class ResidualVQ(Module):
         if self.training and self.shared_codebook:
 
             shared_layer = first(self.layers)
-            if self.vq_is_ema_updating:
-                shared_layer._codebook.update_ema()
-                shared_layer.update_in_place_optimizer()
 
-            all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
-            shared_layer.expire_codes_(all_codes_for_expire)
+            if not default(freeze_codebook, shared_layer.freeze_codebook):
+                if self.vq_is_ema_updating:
+                    shared_layer._codebook.update_ema()
+                    shared_layer.update_in_place_optimizer()
+
+                all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
+                shared_layer.expire_codes_(all_codes_for_expire)
 
         # handle diveq
 
@@ -634,6 +651,12 @@ class ResidualVQ(Module):
 
         if return_loss:
             return quantized_out, sum(ce_losses)
+
+        # restore image feature map shape
+
+        if self.accept_image_fmap:
+            quantized_out = rearrange(quantized_out, 'b (h w) c -> b c h w', h = height, w = width)
+            all_indices = rearrange(all_indices, 'b (h w) q -> b h w q', h = height, w = width)
 
         # stack all losses and indices
 
@@ -700,11 +723,11 @@ class GroupedResidualVQ(Module):
         indices = None,
         return_all_codes = False,
         sample_codebook_temp = None,
-        freeze_codebook = False,
+        freeze_codebook = None,
         mask = None,
     ):
-        shape, split_dim, device = x.shape, self.split_dim, x.device
-        assert shape[split_dim] == self.dim
+        split_dim, device = self.split_dim, x.device
+        assert_shape(x, 'b d ...' if self.accept_image_fmap else '... d', d = self.dim)
 
         # split the feature dimension into groups
 

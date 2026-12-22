@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from einx import get_at
 from einops import rearrange, pack, unpack
+from torch_einops_utils.shape import assert_shape
 
 from vector_quantize_pytorch.vector_quantize_pytorch import rotate_to
 
@@ -156,4 +157,4 @@ if __name__ == '__main__':
 
     quantized, indices, commit_loss = sim_vq(x)
 
-    assert x.shape == quantized.shape
+    assert_shape([(x, 's...'), (quantized, 's...')])

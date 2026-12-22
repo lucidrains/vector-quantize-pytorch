@@ -61,6 +61,7 @@ class HierarchicalVQ(nn.Module):
         kmeans_init = True,
         kmeans_iters = 10,
         dead_code_threshold_ratio = 0.1,
+        dead_code_distance_ratio = None,
         reset_cluster_size_ratio = None,
         threshold_ema_dead_code = None,
         stochastic_sample_codes = False,
@@ -142,6 +143,7 @@ class HierarchicalVQ(nn.Module):
             kmeans_init = kmeans_init,
             kmeans_iters = kmeans_iters,
             dead_code_threshold_ratio = dead_code_threshold_ratio,
+            dead_code_distance_ratio = dead_code_distance_ratio,
             reset_cluster_size_ratio = reset_cluster_size_ratio,
             threshold_ema_dead_code = threshold_ema_dead_code,
             stochastic_sample_codes = stochastic_sample_codes,
@@ -280,8 +282,8 @@ class HierarchicalVQ(nn.Module):
             # fully masked level - skip vq, avoiding empty kmeans / nan masked means
 
             if exists(level_mask) and not level_mask.any():
-                quantized = level_down.new_zeros(level_down.shape)
-                level_indices = torch.full(level_down.shape[:2], -1, dtype = torch.long, device = x.device)
+                quantized = torch.zeros_like(level_down)
+                level_indices = torch.full(tuple(shape(level_down, '[b n] c')), -1, dtype = torch.long, device = x.device)
                 commit_loss = level_down.new_zeros(())
             else:
                 quantized, level_indices, commit_loss = self.get_vq(level_index)(
