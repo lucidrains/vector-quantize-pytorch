@@ -10,51 +10,44 @@
 # ]
 # ///
 
-from tqdm.auto import trange
-from math import log2
+from functools import partial
 
 import fire
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from torchvision import datasets, transforms
 from torch.utils.data import DataLoader
-from torch.optim import AdamW
+from torchvision import datasets, transforms
+from tqdm.auto import tqdm
 
-from vector_quantize_pytorch import LFQ, Sequential
-
-# helpers
-
-def exists(val):
-    return val is not None
-
-def default(val, d):
-    return val if exists(val) else d
+from vector_quantize_pytorch import LFQ, AutoEncoder, AutoEncoderTrainer
 
 # classes
 
-def LFQAutoEncoder(
-    codebook_size,
-    **vq_kwargs
-):
-    assert log2(codebook_size).is_integer()
-    quantize_dim = int(log2(codebook_size))
-
-    return Sequential(
+def LFQAutoEncoder(codebook_size, **vq_kwargs):
+    encoder = [
         nn.Conv2d(1, 16, kernel_size = 3, stride = 1, padding = 1),
         nn.MaxPool2d(kernel_size = 2, stride = 2),
         nn.GELU(),
         nn.Conv2d(16, 32, kernel_size = 3, stride = 1, padding = 1),
         nn.MaxPool2d(kernel_size = 2, stride = 2),
         nn.GroupNorm(4, 32, affine = False),
-        nn.Conv2d(32, quantize_dim, kernel_size = 1),
-        LFQ(dim = quantize_dim, **vq_kwargs),
-        nn.Conv2d(quantize_dim, 32, kernel_size = 3, stride = 1, padding = 1),
-        nn.Upsample(scale_factor = 2, mode = "nearest"),
+    ]
+
+    decoder = [
+        nn.Upsample(scale_factor = 2, mode = 'nearest'),
         nn.Conv2d(32, 16, kernel_size = 3, stride = 1, padding = 1),
         nn.GELU(),
-        nn.Upsample(scale_factor = 2, mode = "nearest"),
+        nn.Upsample(scale_factor = 2, mode = 'nearest'),
         nn.Conv2d(16, 1, kernel_size = 3, stride = 1, padding = 1),
+    ]
+
+    return AutoEncoder(
+        encoder = encoder,
+        quantizer = LFQ(codebook_size = codebook_size, **vq_kwargs),
+        decoder = decoder,
+        dim = 32,
+        output_activation = partial(torch.clamp, min = -1., max = 1.),
+        recon_loss = 'l1',
     )
 
 def train(
@@ -69,17 +62,15 @@ def train(
     orthogonal_rotation = False
 ):
     torch.random.manual_seed(seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
     model = LFQAutoEncoder(
         codebook_size = codebook_size,
         entropy_loss_weight = entropy_loss_weight,
         diversity_gamma = diversity_gamma,
         spherical = spherical,
-        orthogonal_rotation = orthogonal_rotation
-    ).to(device)
-
-    opt = AdamW(model.parameters(), lr = lr)
+        orthogonal_rotation = orthogonal_rotation,
+    )
 
     transform = transforms.Compose([
         transforms.ToTensor(),
@@ -87,42 +78,36 @@ def train(
     ])
 
     train_dataset = DataLoader(
-        datasets.FashionMNIST(root = "~/data/fashion_mnist", train = True, download = True, transform = transform),
+        datasets.FashionMNIST(root = '~/data/fashion_mnist', train = True, download = True, transform = transform),
         batch_size = batch_size,
         shuffle = True,
     )
 
-    def iterate_dataset(data_loader):
-        data_iter = iter(data_loader)
-        while True:
-            try:
-                x, y = next(data_iter)
-            except StopIteration:
-                data_iter = iter(data_loader)
-                x, y = next(data_iter)
-            yield x.to(device), y.to(device)
+    trainer = AutoEncoderTrainer(
+        model,
+        lr = lr,
+        max_grad_norm = None,
+        device = device,
+    )
 
-    dl_iter = iterate_dataset(train_dataset)
+    pbar = tqdm(total = train_iter)
 
-    pbar = trange(train_iter)
-
-    for _ in pbar:
-        opt.zero_grad()
-        x, _ = next(dl_iter)
-
-        out, indices, entropy_aux_loss = model(x)
-        out = out.clamp(-1., 1.)
-
-        rec_loss = F.l1_loss(out, x)
-        (rec_loss + entropy_aux_loss).backward()
-
-        opt.step()
-
+    def on_step(out):
+        pbar.update(1)
+        active = out.metrics.utilization * 100. if out.metrics else 0.
         pbar.set_description(
-            f"rec loss: {rec_loss.item():.3f} | "
-            f"entropy aux loss: {entropy_aux_loss.item():.3f} | "
-            f"active %: {indices.unique().numel() / codebook_size * 100:.3f}"
+            f'rec loss: {out.recon_loss:.3f} | '
+            f'entropy aux loss: {out.quantize_loss:.3f} | '
+            f'active %: {active:.3f}'
         )
 
-if __name__ == "__main__":
+    trainer.fit(
+        train_dataset,
+        steps = train_iter,
+        metrics_every = 1,
+        on_step_end = on_step,
+    )
+    pbar.close()
+
+if __name__ == '__main__':
     fire.Fire(train)

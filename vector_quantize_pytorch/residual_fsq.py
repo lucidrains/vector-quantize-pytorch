@@ -5,7 +5,7 @@ from math import ceil
 from functools import partial
 
 import torch
-from torch import nn, tensor
+from torch import nn, tensor, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 from torch.amp import autocast
@@ -14,8 +14,8 @@ import torch.distributed as dist
 from vector_quantize_pytorch.finite_scalar_quantization import FSQ
 
 from einops import rearrange, repeat, reduce, pack, unpack
-
 from einx import get_at
+from torch_einops_utils.shape import assert_shape, shape, size
 
 # helper functions
 
@@ -124,13 +124,18 @@ class ResidualFSQ(Module):
 
     @property
     def codebooks(self):
+        first_layer = first(self.layers)
         codebooks = [layer.implicit_codebook for layer in self.layers]
-        codebooks = torch.stack(codebooks, dim = 0)
-        return codebooks
+
+        if not exists(first_layer.implicit_codebook):
+            indices = torch.arange(self.codebook_size, device = self.scales.device)
+            codebooks = [layer._indices_to_codes(indices).to(self.scales) for layer in self.layers]
+
+        return torch.stack(codebooks, dim = 0)
 
     def get_codes_from_indices(self, indices):
 
-        batch, quantize_dim = indices.shape[0], indices.shape[-1]
+        quantize_dim = size(indices, '... [q]')
 
         # may also receive indices in the shape of 'b h w q' (accept_image_fmap)
 
@@ -148,7 +153,14 @@ class ResidualFSQ(Module):
         mask = indices == -1
         indices = indices.masked_fill(mask, 0) # have it fetch a dummy code to be masked out later
 
-        all_codes = get_at('q [c] d, b n q -> q b n d', self.codebooks, indices)
+        # fetch codes from either materialized codebook or the levels directly
+
+        first_layer = first(self.layers)
+
+        if exists(first_layer.implicit_codebook):
+            all_codes = get_at('q [c] d, b n q -> q b n d', self.codebooks, indices)
+        else:
+            all_codes = first_layer._indices_to_codes(rearrange(indices, 'b n q -> q b n')).to(self.scales)
 
         # mask out any codes that were dropout-ed
 
@@ -220,7 +232,7 @@ class ResidualFSQ(Module):
             if quant_dropout_multiple_of != 1:
                 rand_quantize_dropout_index = round_up_multiple(rand_quantize_dropout_index + 1, quant_dropout_multiple_of) - 1
 
-            null_indices = torch.full(x.shape[:2], -1., device = device, dtype = torch.long)
+            null_indices = torch.full(tuple(shape(x, '[b n] ...')), -1., device = device, dtype = torch.long)
 
         # go through the layers
 
@@ -322,8 +334,8 @@ class GroupedResidualFSQ(Module):
         x,
         return_all_codes = False
     ):
-        shape, split_dim, device = x.shape, self.split_dim, x.device
-        assert shape[split_dim] == self.dim
+        split_dim, device = self.split_dim, x.device
+        assert_shape(x, 'b d ...' if self.accept_image_fmap else '... d', d = self.dim)
 
         # split the feature dimension into groups
 

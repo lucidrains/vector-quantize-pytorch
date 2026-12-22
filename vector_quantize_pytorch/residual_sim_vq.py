@@ -15,6 +15,7 @@ from vector_quantize_pytorch.sim_vq import SimVQ, pack_one
 
 from einx import get_at
 from einops import rearrange, repeat, reduce, pack, unpack
+from torch_einops_utils.shape import shape, size
 
 # helper functions
 
@@ -98,7 +99,7 @@ class ResidualSimVQ(Module):
 
     def get_codes_from_indices(self, indices):
 
-        batch, quantize_dim = indices.shape[0], indices.shape[-1]
+        quantize_dim = size(indices, '... [q]')
 
         # may also receive indices in the shape of 'b h w q' (images)
 
@@ -169,7 +170,7 @@ class ResidualSimVQ(Module):
             if quant_dropout_multiple_of != 1:
                 rand_quantize_dropout_index = round_up_multiple(rand_quantize_dropout_index + 1, quant_dropout_multiple_of) - 1
 
-            null_indices_shape = (x.shape[0], *x.shape[2:]) if self.channel_first else tuple(x.shape[:2])
+            null_indices_shape = tuple(shape(x, 'b c ... -> b ...')) if self.channel_first else tuple(shape(x, '[b n] ...'))
             null_indices = torch.full(null_indices_shape, -1., device = device, dtype = torch.long)
             null_loss = torch.full((), 0., device = device, dtype = x.dtype)
 
