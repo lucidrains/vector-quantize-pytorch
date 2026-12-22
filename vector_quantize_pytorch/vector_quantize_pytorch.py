@@ -1305,7 +1305,8 @@ class VectorQuantize(Module):
                     c, h = shape(loss, 'c (b h) ... -> c h', b = b)
                     loss_mask = repeat(mask, 'b n -> c (b h) n', c = c, h = h)
 
-                loss = loss[loss_mask].mean()
+                loss = loss[loss_mask]
+                loss = loss.sum() / max(loss.numel(), 1)
 
             else:
                 loss = F.mse_loss(quantize, x.detach())
@@ -1360,8 +1361,10 @@ class VectorQuantize(Module):
             ce_loss = F.cross_entropy(
                 rearrange(distances, dist_einops_eq, b = batch),
                 codes,
-                ignore_index = -1
+                ignore_index = -1,
+                reduction = 'sum'
             )
+            ce_loss = ce_loss / (codes != -1).sum().clamp(min = 1)
 
             return ce_loss
 
@@ -1443,7 +1446,8 @@ class VectorQuantize(Module):
                             c, h = shape(commit_loss, 'c (b h) ... -> c h', b = b)
                             loss_mask = repeat(loss_mask, 'b n -> c (b h) n', c = c, h = h)
 
-                        commit_loss = commit_loss[loss_mask].mean()
+                        commit_loss = commit_loss[loss_mask]
+                        commit_loss = commit_loss.sum() / max(commit_loss.numel(), 1)
                     else:
                         commit_loss = F.mse_loss(commit_quantize, x)
 
