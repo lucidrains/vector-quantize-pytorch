@@ -101,8 +101,8 @@ def main(
             )
 
         def forward(self, codes):
-            flat_codes = codes.reshape(codes.shape[0], -1)
-            return self.net(flat_codes).reshape(-1, num_chars, 256)
+            flat_codes = rearrange(codes, 'b ... -> b (...)')
+            return rearrange(self.net(flat_codes), 'b (n c) -> b n c', n = num_chars, c = 256)
 
     evo_lfq = EvoLFQ(
         encoder = StringEncoder(),
@@ -127,7 +127,7 @@ def main(
         opt.zero_grad()
         batch_text = generate_phrase_batch(64)
         logits, _, aux_loss = evo_lfq(batch_text)
-        rec_loss = F.cross_entropy(logits.view(-1, 256), batch_text.view(-1))
+        rec_loss = F.cross_entropy(rearrange(logits, 'b n c -> (b n) c'), rearrange(batch_text, 'b n -> (b n)'))
         loss = rec_loss + aux_loss
         loss.backward()
         opt.step()

@@ -9,7 +9,8 @@ from torch import nn, tensor, arange
 import torch.nn.functional as F
 from torch.nn import Module
 
-from einops import einsum, pack, unpack
+from einops import einsum, rearrange, pack, unpack
+from torch_einops_utils.shape import assert_shape
 
 # constants
 
@@ -55,7 +56,7 @@ class BinaryMapper(Module):
         self.num_codes = 2 ** bits
 
         power_two = 2 ** arange(bits)
-        codes = (arange(self.num_codes)[:, None].bitwise_and(power_two) != 0).byte().bool()
+        codes = (rearrange(arange(self.num_codes), 'c -> c 1').bitwise_and(power_two) != 0).byte().bool()
 
         self.register_buffer('power_two', power_two, persistent = False)
         self.register_buffer('codes', codes, persistent = False)
@@ -136,7 +137,7 @@ class BinaryMapper(Module):
         straight_through = default(straight_through, self.training)
         calc_aux_loss = default(calc_aux_loss, self.training)
 
-        assert logits.shape[-1] == self.bits, f'logits must have a last dimension of {self.bits}'
+        assert_shape(logits, '... d', d = self.bits)
 
         orig_logits = logits
         # allow for any number of leading dimensions
@@ -203,12 +204,12 @@ if __name__ == '__main__':
 
     sparse_one_hot, indices, aux_loss = binary_mapper(logits, return_indices = True, reduce_aux_kl_loss = False)
 
-    assert sparse_one_hot.shape == (3, 4, 2 ** 8)
-    assert indices.shape == (3, 4)
-    assert aux_loss.shape == (3, 4)
+    assert_shape(sparse_one_hot, 'b n c', b = 3, n = 4, c = 2 ** 8)
+    assert_shape(indices, 'b n', b = 3, n = 4)
+    assert_shape(aux_loss, 'b n', b = 3, n = 4)
 
     joint_log_prob = binary_mapper.log_prob(logits, indices = indices)
-    assert joint_log_prob.shape == (3, 4)
+    assert_shape(joint_log_prob, 'b n', b = 3, n = 4)
 
     joint_log_prob_one_hot = binary_mapper.log_prob(logits, one_hot = sparse_one_hot)
     assert torch.allclose(joint_log_prob, joint_log_prob_one_hot)
