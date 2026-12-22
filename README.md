@@ -209,7 +209,7 @@ quantized, indices, commit_loss = vq(x)
 
 ### Expiring stale codes
 
-Finally, the SoundStream paper has a scheme where they replace codes that have hits below a certain threshold with randomly selected vector from the current batch. You can set this threshold with `threshold_ema_dead_code` keyword.
+Finally, the SoundStream paper has a scheme where it replaces codes that have hits below a certain threshold (expressed as a ratio of the mean cluster size) with randomly selected vectors from the current batch. You can set this threshold with the `dead_code_threshold_ratio` keyword.
 
 ```python
 import torch
@@ -218,7 +218,7 @@ from vector_quantize_pytorch import VectorQuantize
 vq = VectorQuantize(
     dim = 256,
     codebook_size = 512,
-    threshold_ema_dead_code = 2  # should actively replace any codes that have an exponential moving average cluster size less than 2
+    dead_code_threshold_ratio = 0.1  # should actively replace any codes that have an exponential moving average cluster size less than 10% of the mean cluster size
 )
 
 x = torch.randn(1, 1024, 256)
@@ -226,6 +226,8 @@ quantized, indices, commit_loss = vq(x)
 
 # (1, 1024, 256), (1, 1024), (1,)
 ```
+
+The optional distance-aware revival is from Eyal Weiss, [*Small Is Not Dead: Distance-Aware Cluster Revival for e-means*](https://arxiv.org/abs/2611.18238).
 
 ### Orthogonal regularization loss
 
@@ -379,6 +381,8 @@ xhat, indices = quantizer(x)
 
 assert torch.all(xhat == quantizer.indices_to_codes(indices))
 ```
+
+For large grids, pass `materialize_codebook = False` to `FSQ` or `ResidualFSQ`. Encoding and decoding indices then work directly with the levels, without storing every code. Residual quantizers can still enumerate the full grid through `.codebooks` if requested. Codebooks with more than 2³¹ entries use 64-bit indices.
 
 An improvised Residual FSQ, for an attempt to improve audio encoding.
 
@@ -617,6 +621,71 @@ output_tensor, indices, loss = model(input_tensor)
 assert output_tensor.shape == input_tensor.shape
 assert indices.shape == (2, 3, num_codebooks)
 assert loss.item() >= 0
+```
+
+## AutoEncoder Framework
+
+Plug in any encoder, any quantizer in this library (or a custom quantizer), any decoder, and optional perceptual losses or GAN discriminators (e.g. SoundStream or VQGAN) with `AutoEncoder`. It transparently handles tensor layouts (2D vectors, 3D sequences channel-first or channel-last, 4D images, 5D videos), optional bottleneck dimension projections, unified reconstruction + auxiliary + adversarial/feature-matching losses, variable-length masking, exact round-trip tokenization/detokenization, multi-batch k-means initialization, continuous warmup bypass, and OOM-safe codebook utilization/perplexity tracking.
+
+```python
+import torch
+from torch import nn
+from vector_quantize_pytorch import AutoEncoder, AutoEncoderTrainer, ResidualVQ
+
+encoder = [
+    nn.Conv2d(1, 16, 3, stride = 2, padding = 1),
+    nn.GELU(),
+    nn.Conv2d(16, 32, 3, stride = 2, padding = 1),
+]
+
+decoder = [
+    nn.Upsample(scale_factor = 2, mode = 'nearest'),
+    nn.Conv2d(32, 16, 3, padding = 1),
+    nn.GELU(),
+    nn.Upsample(scale_factor = 2, mode = 'nearest'),
+    nn.Conv2d(16, 1, 3, padding = 1),
+]
+
+# swap in ANY quantizer (VectorQuantize, ResidualVQ, GroupedResidualVQ, FSQ,
+# ResidualFSQ, GroupedResidualFSQ, FSP, LFQ, ResidualLFQ, GroupedResidualLFQ,
+# SimVQ, ResidualSimVQ, LatentQuantize, HierarchicalVQ, BinaryMapper)
+
+ae = AutoEncoder(
+    encoder = encoder,
+    quantizer = ResidualVQ(dim = 32, num_quantizers = 4, codebook_size = 256),
+    decoder = decoder,
+    dim = 32,
+    recon_loss = 'l1',
+    quantize_loss_weight = 1.,
+)
+
+x = torch.randn(4, 1, 28, 28)
+
+# one-line training loss
+loss = ae(x, return_loss = True)
+loss.backward()
+
+# or unpack reconstructed, indices, loss (plus optional loss breakdown)
+recon, indices, loss = ae(x)
+metrics = ae.codebook_metrics(indices)
+
+# clean inference & round-trip tokenization
+indices = ae.tokenize(x)          # (4, 7, 7, 4)
+recon   = ae.detokenize(indices)  # (4, 1, 28, 28)
+```
+
+For quick experiments and ablations across quantizers, use `AutoEncoderTrainer` (pure PyTorch, supporting continuous warmup, multi-batch k-means init, EMA weights, gradient accumulation with EMA sync, schedules, mixed precision, evaluation, and checkpointing):
+
+```python
+trainer = AutoEncoderTrainer(
+    ae,
+    lr = 3e-4,
+    ema_decay = 0.995,
+    quantizer_warmup_steps = 50,
+    kmeans_init_batches = 4,
+    max_grad_norm = 1.,
+)
+trainer.fit(train_loader, steps = 1000, val_loader = val_loader, eval_every = 250)
 ```
 
 ## Citations
@@ -892,6 +961,18 @@ assert loss.item() >= 0
 ```
 
 ```bibtex
+@misc{kumbong2026nextconcept,
+    title   = {Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation},
+    author  = {Hermann Kumbong and Ishan S. Khare and Iddah Mlauzi and Andrew Woen and Charles Ding and E. Kelly Buchanan and Simran Arora and Azalia Mirhoseini and Christopher Ré},
+    year    = {2026},
+    eprint  = {2610.14162},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CL},
+    url     = {https://arxiv.org/abs/2610.14162},
+}
+```
+
+```bibtex
 @misc{zhai2026vpvaerethinkingvectorquantization,
     title   = {VP-VAE: Rethinking Vector Quantization via Adaptive Vector Perturbation},
     author  = {Linwei Zhai and Han Ding and Mingzhi Lin and Cui Zhao and Fei Wang and Ge Wang and Wang Zhi and Wei Xi},
@@ -900,5 +981,17 @@ assert loss.item() >= 0
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2602.17133},
+}
+```
+
+```bibtex
+@misc{bessa2026emeansoutperformingkmeansin,
+    title   = {e-means: outperforming k-means (in one-tenth the epochs)},
+    author  = {Swann Bessa and Pierre-Emmanuel Mazaré and Gergely Szilvasy and Hugo Touvron and David Picard and Matthijs Douze and Hervé Jégou},
+    year    = {2026},
+    eprint  = {2611.09501},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2611.09501},
 }
 ```

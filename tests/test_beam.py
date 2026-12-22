@@ -2,6 +2,7 @@ import pytest
 param = pytest.mark.parametrize
 
 import torch
+from einops import rearrange
 from vector_quantize_pytorch import VectorQuantize
 
 @param('training', (True, False))
@@ -53,32 +54,44 @@ def test_topk_and_manual_ema_update(training):
 
 @param('codebook_dim', (256, 128))
 @param('training', (True, False))
+@param('accept_image_fmap', (False, True))
+@param('freeze_codebook', (False, True))
 def test_beam_search(
     codebook_dim,
-    training
+    training,
+    accept_image_fmap,
+    freeze_codebook
 ):
     from vector_quantize_pytorch import ResidualVQ
 
     residual_vq = ResidualVQ(
         dim = 256,
         codebook_dim = codebook_dim,
-        num_quantizers = 8,      # specify number of quantizers
-        codebook_size = 1024,    # codebook size
+        num_quantizers = 4 if accept_image_fmap else 8,      # specify number of quantizers
+        codebook_size = 64 if accept_image_fmap else 1024,    # codebook size
         quantize_dropout = True,
+        accept_image_fmap = accept_image_fmap,
+        freeze_codebook = freeze_codebook,
         beam_size = 2,
         eval_beam_size = 3
     )
 
     residual_vq.train(training)
 
-    x = torch.randn(4, 1024, 256).requires_grad_(training)
+    x = torch.randn(2, 256, 3, 5) if accept_image_fmap else torch.randn(4, 1024, 256)
+    x = x.requires_grad_(training)
 
-    for _ in range(5):
+    codebooks = residual_vq.codebooks.clone()
+
+    for _ in range(2 if accept_image_fmap else 5):
         quantized, indices, commit_loss = residual_vq(x)
 
-    assert quantized.shape == (4, 1024, 256)
-    assert indices.shape == (4, 1024, 8)
-    assert commit_loss.shape == (8,)
+    assert quantized.shape == x.shape
+    assert indices.shape == ((2, 3, 5, 4) if accept_image_fmap else (4, 1024, 8))
+    assert commit_loss.shape == ((4,) if accept_image_fmap else (8,))
+
+    if freeze_codebook or not training:
+        assert torch.equal(residual_vq.codebooks, codebooks)
 
 @param('training', (True, False))
 def test_topk_single_token(training):
@@ -122,7 +135,7 @@ def test_topk_channel_first_with_mask(training):
     assert indices.shape == (2, 4, 2)
     assert loss.shape == (2, 4, 2)
 
-    quantize = quantize.permute(0, 2, 1, 3)
+    quantize = rearrange(quantize, 'b d n k -> b n d k')
 
     assert torch.equal(quantize[~mask], torch.zeros_like(quantize[~mask]))
     assert torch.equal(indices[~mask], torch.full_like(indices[~mask], -1))
