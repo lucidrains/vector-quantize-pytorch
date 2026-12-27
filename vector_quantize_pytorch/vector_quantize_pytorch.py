@@ -206,10 +206,16 @@ def sample_vectors_distributed(local_samples, num):
     rank = distributed.get_rank()
     all_num_samples = all_gather_sizes(local_samples, dim = 0)
 
+    # Only skip sampling when every rank is empty. Keep zero-count ranks
+    # out of the multinomial draw, including the final remainder.
+    nonempty = all_num_samples > 0
+    if not nonempty.any():
+        return None
+
+    samples_per_rank = torch.zeros_like(all_num_samples)
     if rank == 0:
-        samples_per_rank = sample_multinomial(num, all_num_samples / all_num_samples.sum())
-    else:
-        samples_per_rank = torch.empty_like(all_num_samples)
+        counts = all_num_samples[nonempty]
+        samples_per_rank[nonempty] = sample_multinomial(num, counts / counts.sum())
 
     distributed.broadcast(samples_per_rank, src = 0)
     samples_per_rank = samples_per_rank.tolist()
@@ -239,6 +245,8 @@ def kmeans(
     dtype = samples.dtype
 
     means = sample_fn(samples, num_clusters)
+    if not exists(means):
+        return None, None
 
     for _ in range(num_iters):
         if use_cosine_sim:
@@ -461,10 +469,34 @@ class Codebook(Module):
         self.register_buffer('batch_mean', None)
         self.register_buffer('batch_variance', None)
 
+        if use_ddp and not sync_affine_param:
+            self.register_buffer('batch_stats_placeholder', tensor(False), persistent = False)
+
         self.register_buffer('codebook_mean_needs_init', tensor(True))
-        self.register_buffer('codebook_mean', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_mean', torch.zeros(num_codebooks, 1, dim))
         self.register_buffer('codebook_variance_needs_init', tensor(True))
-        self.register_buffer('codebook_variance', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_variance', torch.ones(num_codebooks, 1, dim))
+
+    # DDP needs matching buffers, but a checkpoint (including an EMA copy)
+    # should only contain statistics computed from real samples.
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if getattr(self, 'batch_stats_placeholder', False):
+            destination.pop(prefix + 'batch_mean', None)
+            destination.pop(prefix + 'batch_variance', None)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if hasattr(self, 'batch_stats_placeholder'):
+            has_stats = prefix + 'batch_mean' in state_dict and prefix + 'batch_variance' in state_dict
+            if has_stats and not exists(self.batch_mean):
+                self.batch_mean = torch.empty_like(self.codebook_mean)
+                self.batch_variance = torch.empty_like(self.codebook_variance)
+            elif not has_stats and self.batch_stats_placeholder:
+                self.batch_mean = self.batch_variance = None
+
+            self.batch_stats_placeholder.fill_(False)
+
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @torch.jit.ignore
     def init_embed_(self, data, mask = None):
@@ -475,12 +507,12 @@ class Codebook(Module):
             c = size(data, '[c] ...')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
-        if is_empty(data):
+        if is_empty(data) and self.sample_fn is batched_sample_vectors:
             return
 
         num_samples = size(data, '... [n] d')
 
-        if num_samples < self.codebook_size:
+        if 0 < num_samples < self.codebook_size:
             logger.warning(f'k-means init received {num_samples} vectors for a codebook of {self.codebook_size} - duplicates will be sampled')
 
         embed, cluster_size = kmeans(
@@ -491,6 +523,9 @@ class Codebook(Module):
             sample_fn = self.sample_fn,
             all_reduce_fn = self.kmeans_all_reduce_fn
         )
+
+        if not exists(embed):
+            return
 
         self.embed.data.copy_(embed)
 
@@ -506,7 +541,7 @@ class Codebook(Module):
         needs_init = getattr(self, buffer_name + "_needs_init", False)
 
         if needs_init:
-            self.register_buffer(buffer_name + "_needs_init", tensor(False))
+            self.register_buffer(buffer_name + "_needs_init", needs_init.new_tensor(False))
 
         if not exists(old_value) or needs_init:
             self.register_buffer(buffer_name, new_value.detach())
@@ -522,14 +557,6 @@ class Codebook(Module):
 
         var_fn = partial(torch.var, unbiased = False)
 
-        # calculate codebook mean and variance
-
-        embed = rearrange(embed, 'h ... d -> h (...) d')
-
-        if self.training:
-            self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
-            self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
-
         # prepare batch data, which depends on whether it has masking
 
         data = rearrange(data, 'h ... d -> h (...) d')
@@ -538,8 +565,30 @@ class Codebook(Module):
             c = size(data, '[c] n d')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
-        if is_empty(data):
+        if self.sync_affine_param:
+            num_vectors = data.new_tensor(size(data, 'h [n] d'))
+            distributed.all_reduce(num_vectors)
+            empty = num_vectors.item() == 0
+        else:
+            empty = is_empty(data)
+
+        # The first valid batch can arrive in eval mode. Do not use
+        # uninitialized codebook statistics or let padding decay them.
+        if not empty and self.initted and (self.training or self.codebook_mean_needs_init):
+            embed = rearrange(embed, 'h ... d -> h (...) d')
+            self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
+            self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
+
+        if empty:
+            if self.use_ddp and not self.sync_affine_param and not exists(self.batch_mean):
+                self.batch_mean = data.new_zeros(self.codebook_mean.shape)
+                self.batch_variance = data.new_ones(self.codebook_variance.shape)
+                self.batch_stats_placeholder.fill_(True)
             return
+
+        if getattr(self, 'batch_stats_placeholder', False):
+            self.batch_mean = self.batch_variance = None
+            self.batch_stats_placeholder.fill_(False)
 
         # calculate batch mean and variance
 
@@ -547,13 +596,6 @@ class Codebook(Module):
             self.update_with_decay('batch_mean', reduce(data, 'h n d -> h 1 d', 'mean'), self.affine_param_batch_decay)
             self.update_with_decay('batch_variance', reduce(data, 'h n d -> h 1 d', var_fn), self.affine_param_batch_decay)
             return
-
-        num_vectors, device, dtype = size(data, 'h [n] d'), data.device, data.dtype
-
-        # number of vectors, for denominator
-
-        num_vectors = tensor(num_vectors, device = device, dtype = dtype)
-        distributed.all_reduce(num_vectors)
 
         # calculate distributed mean
 
@@ -583,7 +625,7 @@ class Codebook(Module):
             if exists(seq_mask):
                 samples = samples[seq_mask[ind]]
 
-            if is_empty(samples):
+            if is_empty(samples) and self.replace_sample_fn is batched_sample_vectors:
                 continue
 
             num_samples = size(samples, '[n] ...')
@@ -605,6 +647,9 @@ class Codebook(Module):
                 num_dead = num_samples
 
             sampled = self.replace_sample_fn(rearrange(samples, '... -> 1 ...'), num_dead)
+            if not exists(sampled):
+                continue
+
             sampled = rearrange(sampled, '1 ... -> ...')
 
             sampled = sampled.to(self.embed.data)
@@ -668,12 +713,21 @@ class Codebook(Module):
             codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
             batch_std = self.batch_variance.clamp(min = 1e-5).sqrt()
             flatten = (flatten - self.batch_mean) * (codebook_std / batch_std) + self.codebook_mean
+            if exists(mask):
+                # A large padding value can overflow the affine transform.
+                flatten.masked_fill_(~rearrange(mask, '... -> ... 1'), 0.)
 
         if exists(mask):
             embed_onehot = embed_onehot.masked_fill(~rearrange(mask, '... -> ... 1'), 0.)
 
         cluster_size = embed_onehot.sum(dim = 1)
         self.all_reduce_fn(cluster_size)
+
+        # An empty final microbatch must still flush statistics accumulated
+        # by earlier microbatches. Only skip a completely empty update.
+        if self.use_ddp and (exists(mask) or is_empty(flatten)) and not cluster_size.any():
+            if accum_ema_update or not exists(self.cluster_size.grad):
+                return False
 
         embed_sum = einsum('h n d, h n c -> h c d', flatten, embed_onehot)
         embed_sum = embed_sum.contiguous()
@@ -684,7 +738,13 @@ class Codebook(Module):
 
         if exists(self.dead_code_distance_ratio):
             assigned_embed = einsum('h n c, h c d -> h n d', embed_onehot, self.embed.detach())
-            sq_dist = ((flatten.detach() - assigned_embed) ** 2).sum(dim = -1)
+            residual = flatten.detach() - assigned_embed
+
+            # Large padding can overflow when squared, even with a zero assignment.
+            if exists(mask):
+                residual.masked_fill_(~rearrange(mask, '... -> ... 1'), 0.)
+
+            sq_dist = (residual ** 2).sum(dim = -1)
             distortion = einsum('h n, h n c -> h c', sq_dist, embed_onehot).detach()
             self.all_reduce_fn(distortion)
 
@@ -700,6 +760,8 @@ class Codebook(Module):
             ema_inplace(self.cluster_size, cluster_size, self.decay, ema_update_weight)
             ema_inplace(self.embed_avg, embed_sum, self.decay, ema_update_weight)
 
+        return True
+
     def update_codebook(
         self,
         flatten,
@@ -714,9 +776,9 @@ class Codebook(Module):
         if not ema_update and not self.has_dead_code_replacement:
             return
 
-        self.track_cluster_size_and_embed_avg(flatten, embed_onehot, mask, ema_update_weight, accum_ema_update)
+        updated = self.track_cluster_size_and_embed_avg(flatten, embed_onehot, mask, ema_update_weight, accum_ema_update)
 
-        if accum_ema_update:
+        if not updated or accum_ema_update:
             return
 
         if ema_update and not self.manual_ema_update:

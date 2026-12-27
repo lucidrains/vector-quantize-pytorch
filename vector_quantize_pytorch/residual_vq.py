@@ -616,12 +616,21 @@ class ResidualVQ(Module):
             shared_layer = first(self.layers)
 
             if not default(freeze_codebook, shared_layer.freeze_codebook):
+                codebook = shared_layer._codebook
+
                 if self.vq_is_ema_updating:
-                    shared_layer._codebook.update_ema()
+                    codebook.update_ema()
                     shared_layer.update_in_place_optimizer()
 
-                all_codes_for_expire = rearrange(all_residuals, '... n l d -> ... (n l) d')
-                shared_layer.expire_codes_(all_codes_for_expire)
+                if codebook.has_dead_code_replacement:
+                    # ResidualVQ uses one codebook head across batches and residual stages.
+                    samples = rearrange(all_residuals, '... d -> 1 (...) d')
+                    seq_mask = None
+
+                    if exists(mask):
+                        seq_mask = repeat(mask, '... -> 1 (... l)', l = all_residuals.shape[-2])
+
+                    codebook.expire_codes_(codebook.transform_input(samples), seq_mask = seq_mask)
 
         # handle diveq
 
