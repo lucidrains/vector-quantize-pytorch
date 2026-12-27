@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import timedelta
 
 import pytest
@@ -56,15 +57,38 @@ def _check_masked_codebook(rank, init_method):
             dim = 2, codebook_size = 2, sync_codebook = True,
             affine_param = True, sync_affine_param = False, commitment_weight = 0.
         )
+        local_book = local_vq._codebook
+        local_book.embed.copy_(data)
+        local_vq(x, mask = empty, freeze_codebook = True)
+        assert local_book.codebook_mean_needs_init
         local_vq.eval()
         local_vq(x, mask = mask, freeze_codebook = True)
-        local_book = local_vq._codebook
         assert local_book.batch_mean is not None and local_book.batch_variance is not None
-        local_vq(data, freeze_codebook = True)
+        batch_stats = {'batch_mean', 'batch_variance'}
+        restored = deepcopy(local_vq)
+        if rank == 0:
+            assert batch_stats.isdisjoint(local_book.state_dict())
+        out, _, _ = local_vq(data, freeze_codebook = True)
+        torch.testing.assert_close(out, data)
+        assert batch_stats.issubset(local_book.state_dict())
         torch.testing.assert_close(local_book.batch_mean, book.batch_mean)
         torch.testing.assert_close(local_book.batch_variance, book.batch_variance)
-        local_vq(data + 10., freeze_codebook = True)
-        torch.testing.assert_close(local_book.batch_mean, book.batch_mean + 0.1)
+        restored.load_state_dict(local_vq.state_dict())
+        for model in (local_vq, restored):
+            model(data + 10., freeze_codebook = True)
+            torch.testing.assert_close(model._codebook.batch_mean, book.batch_mean + 0.1)
+
+        # Only the first microbatch contributes samples. The last one still
+        # has to apply the accumulated update exactly once.
+        accumulated = VectorQuantize(
+            dim = 2, codebook_size = 1, sync_codebook = True, commitment_weight = 0., decay = 0.5
+        )
+        accumulated(x, mask = mask, accum_ema_update = True)
+        accumulated(x, mask = empty)
+        stats = accumulated._codebook
+        torch.testing.assert_close(stats.cluster_size, torch.ones(1, 1))
+        torch.testing.assert_close(stats.embed_avg, torch.tensor([[[3., 5.]]]))
+        assert stats.cluster_size.grad is None and stats.embed_avg.grad is None
 
         # A locally empty level still needs to take part in the forward and backward passes.
         hq = HierarchicalVQ(
