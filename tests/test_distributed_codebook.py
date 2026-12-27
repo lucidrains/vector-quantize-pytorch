@@ -81,13 +81,18 @@ def _check_masked_codebook(rank, init_method):
         # Only the first microbatch contributes samples. The last one still
         # has to apply the accumulated update exactly once.
         accumulated = VectorQuantize(
-            dim = 2, codebook_size = 1, sync_codebook = True, commitment_weight = 0., decay = 0.5
+            dim = 2, codebook_size = 1, sync_codebook = True, commitment_weight = 0., decay = 0.5,
+            dead_code_threshold_ratio = 0.1, dead_code_distance_ratio = 1.
         )
-        accumulated(x, mask = mask, accum_ema_update = True)
+        accumulated._codebook.embed.zero_()
+        padded = x.masked_fill(~mask.unsqueeze(-1), 1e20)
+        accumulated(padded, mask = mask, accum_ema_update = True)
         accumulated(x, mask = empty)
         stats = accumulated._codebook
         torch.testing.assert_close(stats.cluster_size, torch.ones(1, 1))
         torch.testing.assert_close(stats.embed_avg, torch.tensor([[[3., 5.]]]))
+        # The two valid vectors contribute (1 + 9 + 25 + 49) * (1 - decay).
+        torch.testing.assert_close(stats.codebook_distortion, torch.tensor([[42.]]))
         assert stats.cluster_size.grad is None and stats.embed_avg.grad is None
 
         # A locally empty level still needs to take part in the forward and backward passes.

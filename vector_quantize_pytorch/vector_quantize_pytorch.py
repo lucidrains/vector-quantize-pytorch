@@ -738,7 +738,13 @@ class Codebook(Module):
 
         if exists(self.dead_code_distance_ratio):
             assigned_embed = einsum('h n c, h c d -> h n d', embed_onehot, self.embed.detach())
-            sq_dist = ((flatten.detach() - assigned_embed) ** 2).sum(dim = -1)
+            residual = flatten.detach() - assigned_embed
+
+            # Large padding can overflow when squared, even with a zero assignment.
+            if exists(mask):
+                residual.masked_fill_(~rearrange(mask, '... -> ... 1'), 0.)
+
+            sq_dist = (residual ** 2).sum(dim = -1)
             distortion = einsum('h n, h n c -> h c', sq_dist, embed_onehot).detach()
             self.all_reduce_fn(distortion)
 
