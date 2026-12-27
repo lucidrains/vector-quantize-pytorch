@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 from torch.multiprocessing import spawn
 
-from vector_quantize_pytorch import HierarchicalVQ, VectorQuantize
+from vector_quantize_pytorch import HierarchicalVQ, ResidualVQ, VectorQuantize
 
 
 def _check_masked_codebook(rank, init_method):
@@ -94,6 +94,24 @@ def _check_masked_codebook(rank, init_method):
         # The two valid vectors contribute (1 + 9 + 25 + 49) * (1 - decay).
         torch.testing.assert_close(stats.codebook_distortion, torch.tensor([[42.]]))
         assert stats.cluster_size.grad is None and stats.embed_avg.grad is None
+
+        # The shared codebook samples from all residual stages at the end.
+        # Only the second sequence on rank 1 contains valid tokens.
+        shared = ResidualVQ(
+            dim = 2, codebook_size = 2, num_quantizers = 2, shared_codebook = True,
+            sync_codebook = True, commitment_weight = 0.,
+            dead_code_threshold_ratio = 0.1, reset_cluster_size_ratio = 0.01
+        )
+        shared_book = shared.layers[0]._codebook
+        shared_book.embed.zero_()
+        shared_book.cluster_size[0, 1] = 100.
+        shared_mask = torch.cat((empty, mask))
+        samples = torch.ones(2, 2, 2).masked_fill(~shared_mask.unsqueeze(-1), 99.)
+        shared(samples, mask = shared_mask)
+        torch.testing.assert_close(shared_book.embed[0, 0], torch.ones(2))
+
+        shared(torch.full_like(samples, 99.), mask = torch.zeros_like(shared_mask))
+        torch.testing.assert_close(shared_book.embed[0, 0], torch.ones(2))
 
         # A locally empty level still needs to take part in the forward and backward passes.
         hq = HierarchicalVQ(
