@@ -206,10 +206,16 @@ def sample_vectors_distributed(local_samples, num):
     rank = distributed.get_rank()
     all_num_samples = all_gather_sizes(local_samples, dim = 0)
 
+    # Only skip sampling when every rank is empty. Keep zero-count ranks
+    # out of the multinomial draw, including the final remainder.
+    nonempty = all_num_samples > 0
+    if not nonempty.any():
+        return None
+
+    samples_per_rank = torch.zeros_like(all_num_samples)
     if rank == 0:
-        samples_per_rank = sample_multinomial(num, all_num_samples / all_num_samples.sum())
-    else:
-        samples_per_rank = torch.empty_like(all_num_samples)
+        counts = all_num_samples[nonempty]
+        samples_per_rank[nonempty] = sample_multinomial(num, counts / counts.sum())
 
     distributed.broadcast(samples_per_rank, src = 0)
     samples_per_rank = samples_per_rank.tolist()
@@ -239,6 +245,8 @@ def kmeans(
     dtype = samples.dtype
 
     means = sample_fn(samples, num_clusters)
+    if not exists(means):
+        return None, None
 
     for _ in range(num_iters):
         if use_cosine_sim:
@@ -461,10 +469,13 @@ class Codebook(Module):
         self.register_buffer('batch_mean', None)
         self.register_buffer('batch_variance', None)
 
+        if use_ddp and not sync_affine_param:
+            self.register_buffer('batch_stats_placeholder', tensor(False), persistent = False)
+
         self.register_buffer('codebook_mean_needs_init', tensor(True))
-        self.register_buffer('codebook_mean', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_mean', torch.zeros(num_codebooks, 1, dim))
         self.register_buffer('codebook_variance_needs_init', tensor(True))
-        self.register_buffer('codebook_variance', torch.empty(num_codebooks, 1, dim))
+        self.register_buffer('codebook_variance', torch.ones(num_codebooks, 1, dim))
 
     @torch.jit.ignore
     def init_embed_(self, data, mask = None):
@@ -475,12 +486,12 @@ class Codebook(Module):
             c = size(data, '[c] ...')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
-        if is_empty(data):
+        if is_empty(data) and self.sample_fn is batched_sample_vectors:
             return
 
         num_samples = size(data, '... [n] d')
 
-        if num_samples < self.codebook_size:
+        if 0 < num_samples < self.codebook_size:
             logger.warning(f'k-means init received {num_samples} vectors for a codebook of {self.codebook_size} - duplicates will be sampled')
 
         embed, cluster_size = kmeans(
@@ -491,6 +502,9 @@ class Codebook(Module):
             sample_fn = self.sample_fn,
             all_reduce_fn = self.kmeans_all_reduce_fn
         )
+
+        if not exists(embed):
+            return
 
         self.embed.data.copy_(embed)
 
@@ -506,7 +520,7 @@ class Codebook(Module):
         needs_init = getattr(self, buffer_name + "_needs_init", False)
 
         if needs_init:
-            self.register_buffer(buffer_name + "_needs_init", tensor(False))
+            self.register_buffer(buffer_name + "_needs_init", needs_init.new_tensor(False))
 
         if not exists(old_value) or needs_init:
             self.register_buffer(buffer_name, new_value.detach())
@@ -522,14 +536,6 @@ class Codebook(Module):
 
         var_fn = partial(torch.var, unbiased = False)
 
-        # calculate codebook mean and variance
-
-        embed = rearrange(embed, 'h ... d -> h (...) d')
-
-        if self.training:
-            self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
-            self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
-
         # prepare batch data, which depends on whether it has masking
 
         data = rearrange(data, 'h ... d -> h (...) d')
@@ -538,8 +544,33 @@ class Codebook(Module):
             c = size(data, '[c] n d')
             data = rearrange(data[mask], '(c n) d -> c n d', c = c)
 
-        if is_empty(data):
+        # Decide whether to update either set of moments before using the
+        # codebook, which may still be uninitialized on a globally empty batch.
+        if self.sync_affine_param:
+            num_vectors = data.new_tensor(size(data, 'h [n] d'))
+            distributed.all_reduce(num_vectors)
+            if num_vectors == 0:
+                return
+        elif is_empty(data):
+            # DDP broadcasts registered buffers even when affine statistics are
+            # local. Keep the same buffer layout as ranks with valid samples.
+            if self.use_ddp and not exists(self.batch_mean):
+                self.batch_mean = data.new_zeros(self.codebook_mean.shape)
+                self.batch_variance = data.new_ones(self.codebook_variance.shape)
+                self.batch_stats_placeholder.fill_(True)
             return
+        elif self.use_ddp and self.batch_stats_placeholder:
+            # Replace identity statistics on the first valid local batch.
+            self.batch_mean = self.batch_variance = None
+            self.batch_stats_placeholder.fill_(False)
+
+        # calculate codebook mean and variance
+
+        embed = rearrange(embed, 'h ... d -> h (...) d')
+
+        if self.training:
+            self.update_with_decay('codebook_mean', reduce(embed, 'h n d -> h 1 d', 'mean'), self.affine_param_codebook_decay)
+            self.update_with_decay('codebook_variance', reduce(embed, 'h n d -> h 1 d', var_fn), self.affine_param_codebook_decay)
 
         # calculate batch mean and variance
 
@@ -547,13 +578,6 @@ class Codebook(Module):
             self.update_with_decay('batch_mean', reduce(data, 'h n d -> h 1 d', 'mean'), self.affine_param_batch_decay)
             self.update_with_decay('batch_variance', reduce(data, 'h n d -> h 1 d', var_fn), self.affine_param_batch_decay)
             return
-
-        num_vectors, device, dtype = size(data, 'h [n] d'), data.device, data.dtype
-
-        # number of vectors, for denominator
-
-        num_vectors = tensor(num_vectors, device = device, dtype = dtype)
-        distributed.all_reduce(num_vectors)
 
         # calculate distributed mean
 
@@ -583,7 +607,7 @@ class Codebook(Module):
             if exists(seq_mask):
                 samples = samples[seq_mask[ind]]
 
-            if is_empty(samples):
+            if is_empty(samples) and self.replace_sample_fn is batched_sample_vectors:
                 continue
 
             num_samples = size(samples, '[n] ...')
@@ -605,6 +629,9 @@ class Codebook(Module):
                 num_dead = num_samples
 
             sampled = self.replace_sample_fn(rearrange(samples, '... -> 1 ...'), num_dead)
+            if not exists(sampled):
+                continue
+
             sampled = rearrange(sampled, '1 ... -> ...')
 
             sampled = sampled.to(self.embed.data)
@@ -675,6 +702,11 @@ class Codebook(Module):
         cluster_size = embed_onehot.sum(dim = 1)
         self.all_reduce_fn(cluster_size)
 
+        # An empty rank still participates. If all ranks are empty, leave the
+        # moving averages and codebook untouched.
+        if self.use_ddp and (exists(mask) or is_empty(flatten)) and not cluster_size.any():
+            return False
+
         embed_sum = einsum('h n d, h n c -> h c d', flatten, embed_onehot)
         embed_sum = embed_sum.contiguous()
         self.all_reduce_fn(embed_sum)
@@ -700,6 +732,8 @@ class Codebook(Module):
             ema_inplace(self.cluster_size, cluster_size, self.decay, ema_update_weight)
             ema_inplace(self.embed_avg, embed_sum, self.decay, ema_update_weight)
 
+        return True
+
     def update_codebook(
         self,
         flatten,
@@ -714,9 +748,9 @@ class Codebook(Module):
         if not ema_update and not self.has_dead_code_replacement:
             return
 
-        self.track_cluster_size_and_embed_avg(flatten, embed_onehot, mask, ema_update_weight, accum_ema_update)
+        updated = self.track_cluster_size_and_embed_avg(flatten, embed_onehot, mask, ema_update_weight, accum_ema_update)
 
-        if accum_ema_update:
+        if not updated or accum_ema_update:
             return
 
         if ema_update and not self.manual_ema_update:

@@ -279,18 +279,25 @@ class HierarchicalVQ(nn.Module):
             level_mask = self.flatten_indices(level_mask) if exists(level_mask) else None
             level_down = self.flatten_spatial(residual_down)
 
-            # fully masked level - skip vq, avoiding empty kmeans / nan masked means
+            # Even a fully masked rank must participate in codebook synchronization.
 
-            if exists(level_mask) and not level_mask.any():
+            vq = self.get_vq(level_index)
+
+            if exists(level_mask) and not vq._codebook.use_ddp and not level_mask.any():
                 quantized = torch.zeros_like(level_down)
                 level_indices = torch.full(tuple(shape(level_down, '[b n] c')), -1, dtype = torch.long, device = x.device)
                 commit_loss = level_down.new_zeros(())
             else:
-                quantized, level_indices, commit_loss = self.get_vq(level_index)(
+                quantized, level_indices, commit_loss = vq(
                     level_down,
                     mask = level_mask,
                     **vq_kwargs
                 )
+
+                if exists(level_mask) and vq._codebook.use_ddp:
+                    # A rank with no targets contributes zero but still participates
+                    # in gradient reduction, including any codebook regularization.
+                    commit_loss = torch.where(level_mask.any(), commit_loss, 0.)
 
             quantized = self.unflatten_spatial[level_index](quantized)
             quantized = self.upsample_to_full(quantized, full_shape, level_index)
