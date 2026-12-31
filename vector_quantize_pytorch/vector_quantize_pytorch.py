@@ -123,7 +123,7 @@ def gumbel_sample(
     training = True,
     topk = None
 ):
-    dtype, dim_size = logits.dtype, logits.shape[dim]
+    dim_size = logits.shape[dim]
 
     if training and stochastic and temperature > 0:
         sampling_logits = (logits / temperature) + gumbel_noise(logits)
@@ -135,7 +135,8 @@ def gumbel_sample(
     else:
         ind = sampling_logits.argmax(dim = dim)
 
-    one_hot = F.one_hot(ind, dim_size).type(dtype)
+    one_hot = logits.new_zeros((*ind.shape, dim_size))
+    one_hot.scatter_(-1, ind.unsqueeze(-1), 1.)
 
     if not straight_through or temperature <= 0. or not training:
         return ind, one_hot
