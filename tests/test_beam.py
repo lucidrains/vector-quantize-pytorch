@@ -1,9 +1,18 @@
 import pytest
-param = pytest.mark.parametrize
-
 import torch
 from einops import rearrange
+
 from vector_quantize_pytorch import VectorQuantize
+from vector_quantize_pytorch.vector_quantize_pytorch import gumbel_sample
+
+param = pytest.mark.parametrize
+
+@param('topk', (None, 2))
+def test_gumbel_sample_assignments(topk):
+    logits = torch.randn(2, 7, 13, dtype = torch.float16)
+    indices, assignments = gumbel_sample(logits, topk = topk)
+    expected = torch.nn.functional.one_hot(indices, 13).to(logits.dtype)
+    torch.testing.assert_close(assignments, expected)
 
 @param('training', (True, False))
 def test_topk_and_manual_ema_update(training):
